@@ -8,6 +8,8 @@ Wants=network-online.target
 Type=oneshot
 User=root
 # Credentials stay out of the unit: bucketool reads them from the config / env_file.
+# Alerts (email/webhook) fire only from scheduled runs; this unit says so outright.
+Environment=BUCKETOOL_SCHEDULED=1
 Environment=BUCKETOOL_CONFIG=/etc/bucketool/bucketool.yml
 ExecStart=/opt/bucketool/bucketool.sh backup all --yes --quiet
 # 3 = finished with warnings (skipped objects, an object changed mid-run): still a success

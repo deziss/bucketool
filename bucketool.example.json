@@ -24,7 +24,26 @@
   "notify": {
     "webhook": "",
     "on_success": false,
-    "healthcheck_url": ""
+    "status": [
+      "failed",
+      "warning"
+    ],
+    "only_scheduled": true,
+    "healthcheck_url": "",
+    "email": {
+      "enabled": false,
+      "to": [],
+      "cc": [],
+      "bcc": [],
+      "from": "",
+      "from_name": "",
+      "subject_prefix": "[bucketool]",
+      "smtplib": "",
+      "username": "",
+      "password_env": "SMTP_PASSWORD",
+      "starttls": true,
+      "timeout": 20
+    }
   },
   "metrics": {
     "textfile_dir": ""

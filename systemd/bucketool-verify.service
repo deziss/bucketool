@@ -7,6 +7,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=root
+# Alerts (email/webhook) fire only from scheduled runs; this unit says so outright.
+Environment=BUCKETOOL_SCHEDULED=1
 Environment=BUCKETOOL_CONFIG=/etc/bucketool/bucketool.yml
 # Re-hash every object of every newest backup, then restore into the scratch target.
 ExecStart=/opt/bucketool/bucketool.sh verify --latest all --full --yes --quiet

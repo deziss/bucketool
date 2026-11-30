@@ -7,10 +7,13 @@ Who this is for: whoever runs object-storage backups on a host with bucketool in
 1. `sudo ./install.sh --with-rclone --systemd`
 2. Fill `/etc/bucketool/bucketool.env` (mode 0600) with access keys. Prefer a **read-only** key for
    sources (`s3:ListBucket`, `s3:GetObject`) and a separate key for targets.
-3. Edit `/etc/bucketool/bucketool.yml`: endpoints, sources, targets, a `scratch` target for drills.
+3. Edit `/etc/bucketool/bucketool.yml`: endpoints, sources, targets, a `scratch` target for drills,
+   and alerts (`notify:` — `status:` list plus `email:` and/or `webhook:`; the SMTP password goes in
+   the env file under the name `password_env` gives).
 4. Match `ReadWritePaths` in `/etc/systemd/system/bucketool-*.service` to `backup_dir`.
 5. `bucketool test --deep` — every line must be OK. Fix anything it reports as unbackupable, or accept
-   it knowingly.
+   it knowingly. A manual run sends no alert mail by design (`notify.only_scheduled`), so prove the
+   mail path once with `BUCKETOOL_SCHEDULED=1 bucketool test --deep`.
 6. `bucketool discover` — confirm no bucket is marked `NOT BACKED UP` unless that is intended.
 7. Run the first backup by hand: `sudo systemctl start bucketool-backup.service`, then
    `journalctl -u bucketool-backup -f`. First runs download everything; later runs only changes.
@@ -54,6 +57,9 @@ Single files: `bucketool restore --latest media --include 'path/to/file.pdf' --t
 snapshot backups the file is also simply at `/backup/s3/media/<timestamp>/data/path/to/file.pdf`.
 
 ## 5. Responding to alerts
+
+Alert mail and webhook posts come from scheduled runs only (`notify.only_scheduled`): a run you
+start by hand stays quiet, so an expected alert after one never arrives — read the log instead.
 
 | Alert | Do |
 |---|---|

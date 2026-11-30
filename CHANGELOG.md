@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.0 — 2026-11-30
+
+- **Email alerts.** `notify.email` sends the run report over SMTP: one or many `to`/`cc`/`bcc`
+  recipients, `from` + `from_name`, a `subject_prefix`, any SMTP server (implicit TLS on 465,
+  STARTTLS on 587, or an unauthenticated localhost relay). The password is read from the
+  variable named by `password_env` (or a `password_file`) inside the helper, so it never appears
+  in a command line or the log. Sending mail uses python3, which bucketool already requires.
+- **Choose what alerts**: `notify.status: [failed, warning]` (accepted words: ok/success,
+  failed/error/fail, warning; the old `on_success:` still works and stays in sync). It is
+  `status`, not `on` — YAML reads a bare `on:` as `true`.
+- **Manual runs stay quiet**: `notify.only_scheduled: true` (the default) sends alerts only from
+  cron / systemd runs; a run from a terminal prints nothing to anyone's mailbox. bucketool
+  decides by looking for a terminal — set `BUCKETOOL_SCHEDULED=1` to say so outright (the units
+  in `systemd/` now set it). `only_scheduled: false` restores the old always-alert behaviour,
+  and `notify.email.only_scheduled` overrides it for mail alone.
+- The healthcheck beacon is a beacon, not a message: it keeps firing on every real run,
+  manual ones included.
+- `bucketool.sh test` now reports the alert setup (statuses, run type, recipients, whether the
+  SMTP password variable is set); `test --deep` sends one live test mail from a scheduled run.
+- Fix: a bare `host` SMTP server defaults to port 587 with STARTTLS (implicit TLS only for
+  `smtps://` or an explicit `:465`), and an IPv6 SMTP server keeps its brackets. An unknown
+  word in `notify.status` is an error instead of being silently dropped.
+
 ## 1.0.2 — 2026-11-13
 
 - `access_key_env` / `secret_key_env` holding a key value instead of a variable name is now an

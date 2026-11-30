@@ -34,9 +34,26 @@ defaults:
   # age_identity_file: /etc/bucketool/age.key   # needed to restore / fully verify encrypted archives
 
 notify:
-  webhook: ""                       # POST JSON on failure/warning (and success if on_success)
-  on_success: false
-  healthcheck_url: ""               # healthchecks.io-style: /start, success, /fail
+  webhook: ""                       # POST JSON on the statuses in `status`
+  on_success: false                 # legacy switch: true adds "ok" to status (status wins if both are set)
+  status: [failed, warning]         # which runs alert: ok/success, failed/error, warning  (note: `status`, not `on` — YAML reads a bare on as true)
+  only_scheduled: true              # alert only from cron / systemd runs; a manual run stays quiet
+  healthcheck_url: ""               # healthchecks.io-style: /start, success, /fail (a beacon, not a message: it follows every real run, manual one included)
+  email:                            # SMTP alerts; needs python3 (already required). Credentials stay in env_file.
+    enabled: false
+    to: []                          # one address or a list: ops@corp.com, oncall@corp.com
+    cc: []
+    bcc: []
+    from: ""                        # sender; defaults to the first recipient
+    from_name: ""                   # display name: "Backups (host01)"
+    subject_prefix: "[bucketool]"
+    smtplib: ""                     # smtp.example.com:587 (explicit TLS) | smtps://smtp.example.com:465 (implicit TLS)
+    username: ""                    # SMTP login; leave empty for an unauthenticated relay on localhost
+    password_env: SMTP_PASSWORD     # NAME of a variable in env_file — never the password itself
+    # password_file: /etc/bucketool/smtp.pass
+    starttls: true                  # upgrade a plain 587 connection with STARTTLS
+    timeout: 20
+    # only_scheduled: true          # override notify.only_scheduled for mail alone
 
 metrics:
   textfile_dir: ""                  # e.g. /var/lib/node_exporter/textfile_collector

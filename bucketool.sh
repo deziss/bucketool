@@ -26,7 +26,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly BUCKETOOL_VERSION="1.0.2"
+readonly BUCKETOOL_VERSION="1.1.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME SCRIPT_DIR
@@ -640,7 +640,8 @@ def source_for_label(cfg, label):
 
 
 SECTION_DEFAULTS = {
-    'notify': {'webhook': '', 'on_success': False, 'healthcheck_url': ''},
+    'notify': {'webhook': '', 'on_success': False, 'healthcheck_url': '',
+               'status': [], 'only_scheduled': True, 'email': {}},
     'metrics': {'textfile_dir': ''},
     'offsite': {'enabled': False, 'endpoint': '', 'bucket': '', 'prefix': '', 'retention_days': 90},
     'drill': {'target': '', 'sources': []},
@@ -661,11 +662,250 @@ def emit_section(cfg, name, pfx):
                 die('offsite: endpoint and bucket are required when enabled')
             find(cfg, 'endpoints', str(node['endpoint']))
     if name == 'notify':
-        node['on_success'] = as_bool(node['on_success'], 'notify.on_success')
+        alert_policy(cfg, node)
     if name == 'drill':
         node['sources'] = as_list(node.get('sources'))
     for k, v in node.items():
         emit(pfx + k.upper(), v)
+
+
+# ---------- alert policy (notify: on / only_scheduled / email) ----------
+ALERT_STATUSES = ('ok', 'failed', 'warning')
+ALIAS = {'ok': 'ok', 'success': 'ok', 'ok*': 'ok',
+         'error': 'failed', 'errors': 'failed', 'fail': 'failed', 'failed': 'failed',
+         'warning': 'warning', 'warnings': 'warning', 'warn': 'warning'}
+EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+EMAIL_KEYS = {'enabled', 'to', 'cc', 'bcc', 'from', 'from_name', 'subject_prefix', 'smtplib',
+              'username', 'password', 'password_env', 'password_file', 'starttls', 'timeout',
+              'only_scheduled'}
+EMAIL_DEFAULTS = {'enabled': False, 'to': [], 'cc': [], 'bcc': [], 'from': '', 'from_name': '',
+                  'subject_prefix': '', 'smtplib': '', 'username': '', 'password': '',
+                  'password_env': '', 'password_file': '', 'starttls': True, 'timeout': 20,
+                  'only_scheduled': None}
+
+
+def _addr(v, where):
+    a = str(v).strip()
+    if not EMAIL_RE.match(a):
+        die('%s: %r is not an email address' % (where, a))
+    return a
+
+
+def _smtp_server(v, where):
+    """Accepts host, host:port, smtp://host:port, smtps://host:port.
+    No scheme + tls -> 465, with a scheme the scheme wins."""
+    raw = str(v).strip()
+    scheme, tls = '', None
+    if '://' in raw:
+        head, raw = raw.split('://', 1)
+        scheme = head.strip().lower()
+        if scheme not in ('smtp', 'smtps', 'smtp+starttls', 'smtp+tls'):
+            die('%s: unknown scheme %r (use smtp://, smtps:// or host:port)' % (where, head))
+        tls = scheme in ('smtps', 'smtp+tls')
+    raw = raw.rstrip('/')
+    host, port = raw, None
+    if raw.startswith('['):                       # [::1]:25
+        m = re.match(r'^\[([0-9a-fA-F:.]+)\](?::(\d+))?$', raw)
+        if not m:
+            die('%s: cannot read server %r' % (where, v))
+        host, port = m.group(1), m.group(2)
+    elif raw.count(':') == 1:
+        host, port = raw.split(':', 1)
+    elif ':' in raw:
+        die('%s: cannot read server %r (expected host or host:port)' % (where, v))
+    host = host.strip()
+    if not host:
+        die('%s: SMTP host is empty' % where)
+    if port in (None, ''):
+        port = 465 if tls is True else 587
+    try:
+        port = int(port)
+    except ValueError:
+        die('%s: port %r is not a number' % (where, port))
+    if not 1 <= port <= 65535:
+        die('%s: port %d is out of range' % (where, port))
+    # no scheme written: 465 is the implicit-TLS port, anything else upgrades with STARTTLS
+    if tls is None:
+        tls = (port == 465)
+    if ':' in host:                                 # IPv6: keep the brackets for host:port
+        host = '[%s]' % host
+    return '%s:%d' % (host, port), ('true' if tls else 'false')
+
+
+def _addr_list(node, key, where, seen):
+    out = []
+    for x in as_list(node.get(key)):
+        a = _addr(x, '%s.%s' % (where, key))
+        if a.lower() not in seen:
+            seen.add(a.lower())
+            out.append(a)
+    return out
+
+
+def email_map(node):
+    """Validate notify.email and return the flattened settings the sender uses."""
+    e = node.get('email') or {}
+    if not isinstance(e, dict):
+        die('notify.email: must be a mapping')
+    for k in e:
+        if k not in EMAIL_KEYS:
+            die('notify.email: unknown setting %r (typo?)' % k)
+    m = dict(EMAIL_DEFAULTS)
+    m.update(e)
+    m['enabled'] = as_bool(m['enabled'], 'notify.email.enabled')
+    m['starttls'] = as_bool(m['starttls'], 'notify.email.starttls')
+    # enabled may also be implied by just filling in the settings
+    if 'enabled' not in e and not m['enabled']:
+        m['enabled'] = bool(m['to'] or m['smtplib'])
+    seen = set()
+    to = _addr_list(m, 'to', 'notify.email', seen)
+    cc = _addr_list(m, 'cc', 'notify.email', seen)
+    bcc = _addr_list(m, 'bcc', 'notify.email', seen)
+    m['to'], m['cc'], m['bcc'] = to, cc, bcc
+    m['from_name'] = str(m['from_name'] or '').strip()
+    m['subject_prefix'] = str(m['subject_prefix'] or '').strip()
+    m['username'] = str(m['username'] or '').strip()
+    m['password'] = str(m['password'] or '')
+    m['password_env'] = str(m['password_env'] or '').strip()
+    m['password_file'] = str(m['password_file'] or '').strip()
+    if m['enabled']:
+        if not to:
+            die('notify.email: enabled but no recipient — set to: to one address or a list')
+    if m['smtplib']:
+        m['smtplib'], m['smtp_tls'] = _smtp_server(m['smtplib'], 'notify.email.smtplib')
+    else:
+        m['smtplib'], m['smtp_tls'] = '', 'false'
+    try:
+        timeout = int(str(m['timeout']).strip())
+    except ValueError:
+        die('notify.email.timeout: %r is not a number' % (m['timeout'],))
+    if not 1 <= timeout <= 300:
+        die('notify.email.timeout: %d is out of range (1-300 seconds)' % timeout)
+    m['timeout'] = timeout
+    if m['password_env'] and not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', m['password_env']):
+        # most likely the password itself was pasted here: never echo it
+        die("notify.email: password_env must be the NAME of a variable in env_file (e.g. SMTP_PASSWORD), "
+            "not the password itself — put the value in the env file, or use password: instead")
+    if m['enabled'] and m['password_env'] and m['password_env'] not in os.environ:
+        warn('notify.email: environment variable %s is not set (is env_file loaded?)' % m['password_env'])
+    if m['enabled'] and not m['password'] and not m['password_env'] and not m['password_file'] \
+            and m['username']:
+        warn('notify.email: username is set but no password (password_env / password_file) — sending unauthenticated')
+    if m['enabled'] and not m['smtplib']:
+        die('notify.email: enabled but smtplib is empty — set it to the server, e.g. smtp.example.com:587')
+    frm = str(m['from'] or '').strip()
+    if m['enabled'] and not frm:
+        frm = m['to'][0]
+        warn('notify.email: no "from" address — using the first recipient as the sender')
+    m['from'] = _addr(frm, 'notify.email.from') if frm else ''
+    if m['only_scheduled'] is None:
+        # send_mail() calls this on the raw config node, which has no defaults filled in
+        m['only_scheduled'] = node.get('only_scheduled', True) is not False
+    else:
+        m['only_scheduled'] = as_bool(m['only_scheduled'], 'notify.email.only_scheduled')
+    return m
+
+
+def alert_policy(cfg, node):
+    """Normalise notify: into node['status'] and flat NOTIFY_EMAIL_* keys."""
+    where = 'notify'
+    given = cfg.get('notify') or {}
+    for k in given:
+        if k not in SECTION_DEFAULTS['notify']:
+            if isinstance(k, bool):       # YAML 1.1 parses bare on/off as booleans
+                die('%s: %r must be quoted in YAML (write "on" as status:)' % (where, k))
+            die('%s: unknown setting %r (typo?)' % (where, k))
+    node['on_success'] = as_bool(node.get('on_success', False), where + '.on_success')
+    sched = node.get('only_scheduled', True)
+    node['only_scheduled'] = True if sched is None else as_bool(sched, where + '.only_scheduled')
+    on = [str(x).strip().lower() for x in as_list(node.get('status')) if str(x).strip()]
+    for a in on:
+        if a not in ALIAS:
+            die("%s.status: %r is not a status (ok/success, failed/error, warning)" % (where, a))
+    on = [ALIAS[a] for a in on]
+    if not on:                                   # back-compat: on_success drives 'ok'
+        on = ['ok', 'failed', 'warning'] if node['on_success'] else ['failed', 'warning']
+    ordered = [s for s in ALERT_STATUSES if s in on]
+    node['status'] = ordered
+    node['on_success'] = 'ok' in ordered
+
+    m = email_map(node)
+    node.pop('email', None)
+    for k, v in m.items():
+        emit('NOTIFY_EMAIL_%s' % k.upper(), v)
+
+
+# ---------- SMTP sender (used by the `send-mail` mode) ----------
+def send_mail(cfg, payload_file):
+    """Send one alert. Settings come from the config (notify.email), the subject
+    and body from a JSON payload file written by the shell. The SMTP password is
+    resolved here, from env_file, so it never travels through a command line."""
+    import smtplib, ssl
+    from email.message import EmailMessage
+    from email.utils import formataddr, formatdate, make_msgid
+
+    try:
+        with open(payload_file, encoding='utf-8') as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError) as x:
+        die('notify.email: cannot read the mail request: %s' % x)
+    notify_node = dict(cfg.get('notify') or {})
+    m = email_map(notify_node)
+    if not m['enabled']:
+        return
+    to, cc, bcc = m['to'], m['cc'], m['bcc']
+    host, _, port = m['smtplib'].rpartition(':')
+    if not host or not port.isdigit():
+        die('notify.email: smtplib %r is not host:port' % (m['smtplib'],))
+    host = host[1:-1] if host.startswith('[') and host.endswith(']') else host
+
+    password = ''
+    if m['password_env']:
+        password = os.environ.get(m['password_env'], '')
+    elif m['password_file']:
+        path = os.path.expanduser(m['password_file'])
+        try:
+            with open(path, encoding='utf-8') as fh:
+                password = fh.read().strip()
+        except OSError as x:
+            die('notify.email: cannot read password_file: %s' % x.strerror)
+    else:
+        password = m['password']
+
+    subject = str(payload.get('subject') or 'bucketool report')
+    if m['subject_prefix'] and not subject.startswith(m['subject_prefix']):
+        subject = m['subject_prefix'] + ' ' + subject
+    msg = EmailMessage()
+    sender = m['from'] or to[0]
+    msg['From'] = formataddr((m['from_name'], sender)) if m['from_name'] else sender
+    msg['To'] = ', '.join(to)
+    if cc:
+        msg['Cc'] = ', '.join(cc)
+    msg['Subject'] = subject
+    msg['Date'] = formatdate(localtime=True)
+    msg['Message-ID'] = make_msgid(domain=sender.rpartition('@')[2] or None)
+    msg['X-Mailer'] = 'bucketool ' + str(payload.get('version') or '')
+    msg['Auto-Submitted'] = 'auto-generated'
+    msg.set_content(str(payload.get('body') or ''))
+
+    tls = m['smtp_tls'] == 'true'
+    try:
+        ctx = ssl.create_default_context()
+        if tls:
+            smtp = smtplib.SMTP_SSL(host, int(port), context=ctx, timeout=m['timeout'])
+        else:
+            smtp = smtplib.SMTP(host, int(port), timeout=m['timeout'])
+        with smtp:
+            smtp.ehlo()
+            if not tls and m['starttls'] and smtp.has_extn('starttls'):
+                smtp.starttls(context=ctx)
+                smtp.ehlo()
+            if m['username']:
+                smtp.login(m['username'], password)
+            smtp.sendmail(sender, to + cc + bcc, msg.as_string())
+    except (smtplib.SMTPException, OSError, ssl.SSLError) as x:
+        die('notify.email: sending failed: %s' % (x,))
+    sys.stderr.write('bucketool: alert mail sent to ' + ', '.join(to + cc + bcc) + '\n')
 
 
 # ---------- time helpers ----------
@@ -1707,6 +1947,9 @@ def main():
         for k, v in sorted(ep['options'].items()):
             print('%-12s %s=%s' % ('option', k, v))
         return
+    if mode == 'send-mail':
+        send_mail(with_cfg(a[1]), a[2])   # credentials resolve inside the helper, never via argv
+        return
     cfg_modes = ('defaults', 'section', 'names', 'source', 'target', 'endpoint', 'url-endpoint',
                  'label-policy', 'discover', 'bucket-owner', 'engines')
     if mode in cfg_modes:
@@ -2351,21 +2594,89 @@ disk_guard() {  # disk_guard <dir> <need-bytes> <need-inodes> <what>
 
 json_str() { python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1"; }
 
+scheduled_run() {  # 0 = unattended (cron, systemd, a timer); 1 = a human is watching
+    # BUCKETOOL_SCHEDULED decides it outright when you set it: 1/true/yes/on force
+    # the scheduled answer, 0/false/no/off force the manual one. It is the reliable
+    # switch for wrappers; the units in systemd/ set it.
+    case "${BUCKETOOL_SCHEDULED:-}" in
+        1 | true | TRUE | True | yes | y | on) return 0 ;;
+        0 | false | FALSE | False | no | n | off) return 1 ;;
+        "") ;;
+        *) warn "BUCKETOOL_SCHEDULED='$BUCKETOOL_SCHEDULED' is not a boolean — deciding on its own" ;;
+    esac
+    # Without it: cron and systemd never hand the run a terminal, an operator does.
+    if [[ -t 0 || -t 1 || -t 2 ]]; then return 1; fi
+    return 0
+}
+
+alert_wanted() {  # alert_wanted <status-word> — is this status on the notify.status list?
+    local s
+    for s in ${NOTIFY_STATUS[@]+"${NOTIFY_STATUS[@]}"}; do
+        [[ $s == "$1" ]] && return 0
+    done
+    return 1
+}
+
+alert_allowed() {  # alert_allowed <status-word> — may an alert leave the machine?
+    if [[ ${NOTIFY_ONLY_SCHEDULED:-true} == true ]] && ! scheduled_run; then
+        $VERBOSE && log "alerts skipped: manual run (notify.only_scheduled: true)"
+        return 1
+    fi
+    alert_wanted "$1"
+}
+
+mail_alert_allowed() {  # mail may override notify.only_scheduled for itself
+    local gate="${NOTIFY_EMAIL_ONLY_SCHEDULED:-${NOTIFY_ONLY_SCHEDULED:-true}}"
+    if [[ $gate == true ]] && ! scheduled_run; then
+        $VERBOSE && log "alert mail skipped: manual run (notify.email.only_scheduled: true)"
+        return 1
+    fi
+    alert_wanted "$1"
+}
+
+mail_alert() {  # mail_alert <subject> <body> — never fails the run
+    [[ ${NOTIFY_EMAIL_ENABLED:-false} == true ]] || return 0
+    if $DRY_RUN; then return 0; fi
+    have python3 || return 0
+    local subject="$1" body="$2" payload out
+    payload="$(mktemp "${TMPDIR:-/tmp}/bucketool-mail.XXXXXX")" || { warn "alert mail: cannot build the request"; return 0; }
+    chmod 600 "$payload" 2>/dev/null || true
+    python3 -c 'import json,sys
+json.dump({"subject": sys.argv[1], "body": sys.argv[2], "version": sys.argv[3]},
+          open(sys.argv[4], "w", encoding="utf-8"))' "$subject" "$body" "$BUCKETOOL_VERSION" "$payload" \
+        || warn "alert mail: cannot write the request"
+    if out="$(cfgpy send-mail "$CONFIG" "$payload" 2>&1)"; then
+        [[ -n $out ]] && log "${out#bucketool: }"
+    else
+        warn "alert ${out#bucketool: }"
+    fi
+    rm -f "$payload"
+    return 0
+}
+
 notify() {  # notify <status> <summary>
     local status="$1" summary="$2" word=ok
     (( status == 1 )) && word=failed
     (( status == 3 )) && word=warning
-    have curl || return 0
-    if [[ -n $NOTIFY_HEALTHCHECK_URL ]]; then
+    # A healthcheck beacon only says "the job ran, and here is how it went"; it is
+    # not a message to a person, so it follows every real run, manual ones included.
+    if ! $DRY_RUN && have curl && [[ -n $NOTIFY_HEALTHCHECK_URL ]]; then
         local u="$NOTIFY_HEALTHCHECK_URL"
         (( status == 1 )) && u="${u%/}/fail"
         printf 'url = "%s"\n' "$u" | curl -K - -fsS -m 15 --retry 3 -o /dev/null --data-raw "$summary" 2>/dev/null \
             || warn "healthcheck ping failed"
     fi
-    if [[ -n $NOTIFY_WEBHOOK ]] && { (( status != 0 )) || [[ $NOTIFY_ON_SUCCESS == true ]]; }; then
+    if [[ -n $NOTIFY_WEBHOOK ]] && have curl && alert_allowed "$word"; then
         curl -fsS -m 15 --retry 2 -o /dev/null -X POST -H 'Content-Type: application/json' \
             -d "{\"tool\":\"bucketool\",\"host\":$(json_str "$(hostname)"),\"status\":\"$word\",\"summary\":$(json_str "$summary")}" \
             -K <(printf 'url = "%s"\n' "$NOTIFY_WEBHOOK") 2>/dev/null || warn "webhook notification failed"
+    fi
+    if [[ ${NOTIFY_EMAIL_ENABLED:-false} == true ]] && mail_alert_allowed "$word"; then
+        local host mode
+        host="$(hostname 2>/dev/null || echo unknown)"
+        if scheduled_run; then mode=scheduled; else mode=manual; fi
+        mail_alert "[$word] $summary" "$(printf '%s\n\nhost:     %s\nconfig:   %s\nfinished: %s\nrun type: %s\n' \
+            "$summary" "$host" "$CONFIG" "$(_ts)" "$mode")"
     fi
     return 0
 }
@@ -3243,6 +3554,44 @@ cmd_test() {
             if [[ $ver == *Enabled* ]]; then ok "    bucket versioning enabled (point-in-time history for snapshots)"
             else warn "    bucket versioning is ${ver:-off}: off-site snapshots keep only the newest state"; fi
         fi
+    fi
+    # Alerts: what is switched on, and would it have fired for this run? `test`
+    # itself never sends, so the checks below are config-level only.
+    local runtype=manual; scheduled_run && runtype=scheduled
+    log "alerts on: ${NOTIFY_STATUS[*]}"
+    if $DRY_RUN; then
+        log "alerts: dry run, nothing would be sent"
+    elif [[ ${NOTIFY_ONLY_SCHEDULED:-true} == true ]]; then
+        if [[ $runtype == scheduled ]]; then
+            ok "alerts: this run counts as scheduled, so it would send"
+        else
+            ok "alerts: only_scheduled is on and this run is manual, so nothing is sent (BUCKETOOL_SCHEDULED=1 forces it)"
+        fi
+    else
+        log "alerts: only_scheduled is off, so manual runs send too"
+    fi
+    if [[ -n $NOTIFY_WEBHOOK ]]; then
+        have curl && ok "webhook: $NOTIFY_WEBHOOK" || { err "webhook is set but curl is not installed"; rc=1; }
+    fi
+    [[ -n $NOTIFY_HEALTHCHECK_URL ]] && log "healthcheck beacon: $NOTIFY_HEALTHCHECK_URL (sent on manual runs too)"
+    if [[ ${NOTIFY_EMAIL_ENABLED:-false} == true ]]; then
+        ok "email: ${NOTIFY_EMAIL_TO[*]}${NOTIFY_EMAIL_CC:+ (cc: ${NOTIFY_EMAIL_CC[*]})}${NOTIFY_EMAIL_BCC:+ (bcc: ${NOTIFY_EMAIL_BCC[*]})} via $NOTIFY_EMAIL_SMTPLIB"
+        log "    from: ${NOTIFY_EMAIL_FROM:-$NOTIFY_EMAIL_TO}${NOTIFY_EMAIL_FROM_NAME:+ <$NOTIFY_EMAIL_FROM_NAME>}  tls: $NOTIFY_EMAIL_SMTP_TLS  starttls: $NOTIFY_EMAIL_STARTTLS"
+        if [[ -n ${NOTIFY_EMAIL_PASSWORD_ENV:-} && -z ${!NOTIFY_EMAIL_PASSWORD_ENV:-} ]]; then
+            warn "email: \$$NOTIFY_EMAIL_PASSWORD_ENV is empty — the SMTP login will fail (is env_file readable by this user?)"
+        fi
+        if $deep; then
+            local mgate="${NOTIFY_EMAIL_ONLY_SCHEDULED:-${NOTIFY_ONLY_SCHEDULED:-true}}"
+            if ! $DRY_RUN && { [[ $mgate != true ]] || [[ $runtype == scheduled ]]; }; then
+                log "    --deep: sending a test mail now"
+                mail_alert "[bucketool test] configuration check" \
+                    "$(printf 'This is bucketool %s reporting that notify.email works.\n\nhost:   %s\nconfig: %s\n' "$BUCKETOOL_VERSION" "$(hostname)" "$CONFIG")"
+            else
+                log "    --deep: test mail skipped ($([[ $DRY_RUN == true ]] && echo 'a dry run' || echo 'a manual run with only_scheduled on'))"
+            fi
+        fi
+    else
+        log "email: off"
     fi
     if (( rc == 0 )); then ok "all checks passed"; else err "some checks FAILED"; fi
     return $rc

@@ -53,6 +53,23 @@ def shell_vars(text):
     return out
 
 
+def shell_assign(text):
+    """Parse NAME='value' and NAME=('a' 'b') lines emitted by the helper into a dict."""
+    import shlex
+    out = {}
+    for line in text.splitlines():
+        name, sep, raw = line.partition('=')
+        if not sep:
+            continue
+        raw = raw.strip()
+        if raw.startswith('('):
+            out[name] = shlex.split(raw[1:].rstrip(')'))
+        else:
+            vals = shlex.split(raw)
+            out[name] = vals[0] if vals else ''
+    return out
+
+
 class UrlTests(unittest.TestCase):
     def test_s3_url_defaults_to_tls(self):
         d = H.parse_s3_url('s3://AK:S%2FK@minio.example.com:9000?provider=Minio&path_style=true')
@@ -225,7 +242,8 @@ class ConfigTests(unittest.TestCase):
         j = os.path.join(ROOT, 'bucketool.example.json')
         for mode in (('defaults', 'CFG_'), ('names', 'sources'), ('names', 'targets'),
                      ('source', 'media', 'S_'), ('source', 'invoices', 'S_'), ('source', 'minio_all', 'S_'),
-                     ('target', 'scratch', 'T_'), ('section', 'offsite', 'O_'), ('section', 'drill', 'D_')):
+                     ('target', 'scratch', 'T_'), ('section', 'offsite', 'O_'), ('section', 'drill', 'D_'),
+                     ('section', 'notify', 'N_')):
             self.assertEqual(self.emit(y, *mode), self.emit(j, *mode), mode)
 
     def test_endpoint_emits_env_not_argv(self):
@@ -252,6 +270,201 @@ class ConfigTests(unittest.TestCase):
         r = subprocess.run([sys.executable, self.helper, 'source', p, 'x', 'S_'], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('tar.zst', r.stderr)
+
+
+class NotifyTests(unittest.TestCase):
+    """notify: alert policy + email settings (what the shell gates alerts on)."""
+
+    def setUp(self):
+        text = open(SCRIPT, encoding='utf-8').read()
+        m = re.search(r"<<'PYEOF' \|\| true\n(.*?)\nPYEOF\n", text, re.S)
+        fd, self.helper = tempfile.mkstemp(suffix='.py')
+        os.write(fd, m.group(1).encode())
+        os.close(fd)
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        os.unlink(self.helper)
+
+    def emit(self, notify_body):
+        p = os.path.join(self.dir, 'c.yml')
+        with open(p, 'w', encoding='utf-8') as fh:
+            fh.write('defaults: {backup_dir: /tmp/bt-test}\n')
+            fh.write(notify_body)
+        r = subprocess.run([sys.executable, self.helper, 'section', p, 'notify', 'NOTIFY_'],
+                           capture_output=True, text=True)
+        return r
+
+    def vars(self, notify_body):
+        r = self.emit(notify_body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return shell_assign(r.stdout), r.stderr
+
+    def fails(self, notify_body, *needles):
+        r = self.emit(notify_body)
+        self.assertNotEqual(r.returncode, 0, 'expected a failure for:\n' + notify_body)
+        for needle in needles:
+            self.assertIn(needle, r.stderr)
+        return r.stderr
+
+    # ---- status list ----
+    def test_status_defaults_and_aliases(self):
+        v, _ = self.vars('notify:\n  status: [success, errors, warnings]\n')
+        self.assertEqual(v['NOTIFY_STATUS'], ['ok', 'failed', 'warning'])
+        v, _ = self.vars('notify:\n  status: ["failed"]\n')
+        self.assertEqual(v['NOTIFY_STATUS'], ['failed'])
+
+    def test_status_order_normalised_and_deduped(self):
+        v, _ = self.vars('notify:\n  status: [warning, failed, error, fail]\n')
+        self.assertEqual(v['NOTIFY_STATUS'], ['failed', 'warning'])
+
+    def test_on_success_back_compat(self):
+        v, _ = self.vars('notify:\n  on_success: true\n')
+        self.assertEqual(v['NOTIFY_STATUS'], ['ok', 'failed', 'warning'])
+        self.assertEqual(v['NOTIFY_ON_SUCCESS'], 'true')
+        v, _ = self.vars('notify:\n  on_success: false\n')
+        self.assertEqual(v['NOTIFY_STATUS'], ['failed', 'warning'])
+        # status wins when both are written
+        v, _ = self.vars('notify:\n  on_success: true\n  status: [failed]\n')
+        self.assertEqual(v['NOTIFY_STATUS'], ['failed'])
+        self.assertEqual(v['NOTIFY_ON_SUCCESS'], 'false')
+        # and writing ok in status sets the legacy flag, for configs that read it back
+        v, _ = self.vars('notify:\n  status: [ok]\n')
+        self.assertEqual(v['NOTIFY_ON_SUCCESS'], 'true')
+
+    def test_only_scheduled_defaults_on(self):
+        v, _ = self.vars('notify:\n  webhook: ""\n')
+        self.assertEqual(v['NOTIFY_ONLY_SCHEDULED'], 'true')
+        v, _ = self.vars('notify:\n  only_scheduled: false\n')
+        self.assertEqual(v['NOTIFY_ONLY_SCHEDULED'], 'false')
+
+    def test_bare_on_key_says_use_status(self):
+        err = self.fails('notify:\n  on: [failed]\n', 'status:')
+        self.assertIn('notify', err)
+
+    def test_unknown_notify_setting(self):
+        self.fails('notify:\n  webook: "x"\n', 'unknown setting')
+
+    def test_status_rejects_nonsense(self):
+        self.fails('notify:\n  status: [maybe]\n', 'is not a status')
+
+    # ---- email settings ----
+    def test_email_flattened_to_shell_vars(self):
+        v, _ = self.vars(
+            'notify:\n  email:\n'
+            '    to: [ops@a.com, oncall@a.com]\n    cc: dba@a.com\n'
+            '    from: me@a.com\n    from_name: Backups (host01)\n'
+            '    subject_prefix: "[bucketool]"\n    smtplib: smtp.a.com:587\n'
+            '    username: user\n    password_env: SMTP_PASSWORD\n')
+        self.assertEqual(v['NOTIFY_EMAIL_ENABLED'], 'true')      # implied by to + smtplib
+        self.assertEqual(v['NOTIFY_EMAIL_TO'], ['ops@a.com', 'oncall@a.com'])
+        self.assertEqual(v['NOTIFY_EMAIL_CC'], ['dba@a.com'])
+        self.assertEqual(v['NOTIFY_EMAIL_FROM'], 'me@a.com')
+        self.assertEqual(v['NOTIFY_EMAIL_SMTPLIB'], 'smtp.a.com:587')
+        self.assertEqual(v['NOTIFY_EMAIL_SMTP_TLS'], 'false')
+        self.assertEqual(v['NOTIFY_EMAIL_STARTTLS'], 'true')
+        self.assertEqual(v['NOTIFY_EMAIL_TIMEOUT'], '20')
+        self.assertEqual(v['NOTIFY_EMAIL_ONLY_SCHEDULED'], 'true')
+
+    def test_email_disabled_by_default(self):
+        v, _ = self.vars('notify:\n  webhook: ""\n')
+        self.assertEqual(v['NOTIFY_EMAIL_ENABLED'], 'false')
+        self.assertEqual(v['NOTIFY_EMAIL_TO'], [])
+
+    def test_email_address_deduped_case_insensitively(self):
+        v, _ = self.vars('notify:\n  email:\n    to: [a@x.com, A@x.com]\n    cc: [a@x.com, b@x.com]\n'
+                         '    smtplib: h:25\n')
+        self.assertEqual(v['NOTIFY_EMAIL_TO'], ['a@x.com'])
+        self.assertEqual(v['NOTIFY_EMAIL_CC'], ['b@x.com'])
+
+    def test_tls_follows_the_server_string(self):
+        for smtplib, host, tls in (('smtp.a.com:465', 'smtp.a.com:465', 'true'),
+                                   ('smtp.a.com:587', 'smtp.a.com:587', 'false'),
+                                   ('smtp.a.com', 'smtp.a.com:587', 'false'),
+                                   ('smtps://smtp.a.com', 'smtp.a.com:465', 'true'),
+                                   ('smtp://smtp.a.com:465', 'smtp.a.com:465', 'false'),
+                                   ('smtp+tls://smtp.a.com:25', 'smtp.a.com:25', 'true'),
+                                   ('[::1]:2525', '[::1]:2525', 'false')):
+            v, _ = self.vars('notify:\n  email: {to: [a@x.com], smtplib: "%s"}\n' % smtplib)
+            self.assertEqual(v['NOTIFY_EMAIL_SMTPLIB'], host, smtplib)
+            self.assertEqual(v['NOTIFY_EMAIL_SMTP_TLS'], tls, smtplib)
+
+    def test_email_enabled_without_recipient_or_server(self):
+        self.fails('notify:\n  email:\n    enabled: true\n    smtplib: h:25\n', 'no recipient')
+        self.fails('notify:\n  email:\n    enabled: true\n    to: [a@x.com]\n', 'smtplib is empty')
+
+    def test_email_rejects_bad_input(self):
+        self.fails('notify:\n  email:\n    to: [not-an-address]\n    smtplib: h:25\n', 'not an email address')
+        self.fails('notify:\n  email: {to: [a@x.com], smtplib: "ftp://h"}\n', 'unknown scheme')
+        self.fails('notify:\n  email: {to: [a@x.com], smtplib: "h:99999"}\n', 'out of range')
+        self.fails('notify:\n  email: {to: [a@x.com], smtplib: h:25, timeout: 900}\n', 'out of range')
+        self.fails('notify:\n  email: {to: [a@x.com], smtplib: h:25, timeout: "soon"}\n', 'not a number')
+        self.fails('notify:\n  email:\n    to: [a@x.com]\n    smptplib: h:25\n', 'unknown setting')
+
+    def test_pasted_password_in_password_env_is_not_echoed(self):
+        secret = 'hunter2-super-secret'
+        err = self.fails('notify:\n  email:\n    to: [a@x.com]\n    smtplib: h:25\n'
+                         '    password_env: "%s"\n' % secret, 'must be the NAME of a variable')
+        self.assertNotIn(secret, err)
+
+    def test_email_only_scheduled_override(self):
+        v, _ = self.vars('notify:\n  only_scheduled: true\n'
+                         '  email: {to: [a@x.com], smtplib: h:25, only_scheduled: false}\n')
+        self.assertEqual(v['NOTIFY_ONLY_SCHEDULED'], 'true')
+        self.assertEqual(v['NOTIFY_EMAIL_ONLY_SCHEDULED'], 'false')
+
+    def test_from_defaults_to_first_recipient(self):
+        v, err = self.vars('notify:\n  email: {to: [a@x.com, b@x.com], smtplib: h:25}\n')
+        self.assertEqual(v['NOTIFY_EMAIL_FROM'], 'a@x.com')
+        self.assertIn('no "from" address', err)
+
+    def test_helper_survives_without_email_section(self):
+        # the emit shape the shell relies on must stay in place
+        v, _ = self.vars('notify:\n  webhook: https://h/x\n  healthcheck_url: https://hc/y\n')
+        self.assertEqual(v['NOTIFY_WEBHOOK'], 'https://h/x')
+        self.assertEqual(v['NOTIFY_HEALTHCHECK_URL'], 'https://hc/y')
+        self.assertEqual(v['NOTIFY_EMAIL_ENABLED'], 'false')
+
+    def test_mini_yaml_parses_the_example_notify(self):
+        # hosts without PyYAML read the example with the in-house parser; the
+        # nested email block and its comments must survive it unchanged
+        with open(os.path.join(ROOT, 'bucketool.example.yml'), encoding='utf-8') as fh:
+            cfg = H.mini_yaml(fh.read())
+        node = dict(H.SECTION_DEFAULTS['notify'])
+        node.update(cfg.get('notify') or {})
+        out = shell_vars(capture(H.alert_policy, cfg, node))
+        self.assertEqual(out['NOTIFY_EMAIL_ENABLED'], 'false')
+        self.assertEqual(out['NOTIFY_EMAIL_PASSWORD_ENV'], 'SMTP_PASSWORD')
+        self.assertEqual(out['NOTIFY_EMAIL_SUBJECT_PREFIX'], '[bucketool]')
+
+    def shell_gate(self, funcs, body, env=None, tty=False):
+        """Run the extracted alert-gating shell functions under bash."""
+        pre = ('VERBOSE=false\nlog() { :; }\nwarn() { :; }\n'
+               "NOTIFY_STATUS=('failed' 'warning')\nNOTIFY_ONLY_SCHEDULED=true\n")
+        script = pre + funcs + '\n' + body + '\n'
+        args = ['bash', '-c', script]
+        if tty:
+            # `script` runs the command on a fresh pty; nothing may redirect
+            # inside it or the child would no longer see a terminal
+            args = ['script', '-qec', script, '/dev/null']
+        return subprocess.run(args, capture_output=True, text=True,
+                              env=dict(os.environ, **(env or {}))).returncode
+
+    def test_manual_runs_do_not_alert(self):
+        text = open(SCRIPT, encoding='utf-8').read()
+        funcs = text[text.index('scheduled_run() {'):text.index('mail_alert() {')]
+        env = {k: v for k, v in os.environ.items() if k != 'BUCKETOOL_SCHEDULED'}
+        # a cron-like run (no terminal): scheduled, and failed/warning alert, ok does not
+        self.assertEqual(self.shell_gate(funcs, 'scheduled_run', env), 0)
+        self.assertEqual(self.shell_gate(funcs, 'alert_allowed failed', env), 0)
+        self.assertEqual(self.shell_gate(funcs, 'alert_allowed warning', env), 0)
+        self.assertEqual(self.shell_gate(funcs, 'alert_allowed ok', env), 1)
+        # BUCKETOOL_SCHEDULED=0 forces the manual answer: nothing alerts
+        self.assertEqual(self.shell_gate(funcs, 'alert_allowed failed', dict(env, BUCKETOOL_SCHEDULED='0')), 1)
+        # BUCKETOOL_SCHEDULED=1 forces scheduled even with a terminal
+        self.assertEqual(self.shell_gate(funcs, 'alert_allowed failed', dict(env, BUCKETOOL_SCHEDULED='1'), tty=True), 0)
+        # a real terminal with no override is a manual run: silent
+        self.assertEqual(self.shell_gate(funcs, 'alert_allowed failed', env, tty=True), 1)
 
 
 class ManifestTests(unittest.TestCase):

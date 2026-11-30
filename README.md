@@ -18,8 +18,8 @@ the backup is complete, restores it anywhere, and runs unattended from systemd.
 - **Verified** — a manifest records size, modification time and SHA-256 of every object.
   `verify` re-checks the backup on disk, a restored bucket, or both.
 - **Retention** — keep N days, or daily/weekly/monthly/yearly (GFS), with a floor of N good backups.
-- **Automated** — nightly backup + weekly full verify and restore drill, healthchecks/webhook
-  alerts, Prometheus metrics, off-site copy to a second S3.
+- **Automated** — nightly backup + weekly full verify and restore drill, email/webhook/healthchecks
+  alerts (cron-only, so a manual run stays quiet), Prometheus metrics, off-site copy to a second S3.
 
 Operating procedure: [SOP.md](SOP.md). Something failing: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
@@ -304,12 +304,46 @@ bucketool restore -f /backup/s3/media/20261113T013000Z -t minio_dr --mode mirror
 must match `backup_dir`. cron works too:
 
 ```cron
-30 1 * * * BUCKETOOL_CONFIG=/etc/bucketool/bucketool.yml /opt/bucketool/bucketool.sh backup all -y -q >> /var/log/bucketool-cron.log 2>&1
+30 1 * * * BUCKETOOL_CONFIG=/etc/bucketool/bucketool.yml BUCKETOOL_SCHEDULED=1 /opt/bucketool/bucketool.sh backup all -y -q >> /var/log/bucketool-cron.log 2>&1
 ```
 
-- **Alerts**: `notify.healthcheck_url` gets `/start`, success and `/fail` pings
-  ([healthchecks.io](https://healthchecks.io) or compatible); `notify.webhook` gets a JSON POST on
-  failure or warning (and on success with `on_success: true`). A failed alert never fails a backup.
+- **Alerts**: `notify.status` picks which runs alert (`ok`, `failed`, `warning` — say `success`
+  or `errors` if you prefer; the old `on_success: true` still works). `notify.webhook` gets a
+  JSON POST and `notify.email` sends a mail (see below) for those runs. A failed alert never
+  fails a backup.
+- **Manual runs stay quiet**: with `notify.only_scheduled: true` (the default), a run from a
+  terminal sends nothing — only cron / systemd runs alert. bucketool decides by looking for a
+  terminal; when a wrapper confuses it, say so outright with `BUCKETOOL_SCHEDULED=1` (the units
+  in `systemd/` set it, the cron line above does too). Set `only_scheduled: false` to have
+  manual runs alert as well.
+- **Healthcheck beacon**: `notify.healthcheck_url` gets `/start`, success and `/fail` pings
+  ([healthchecks.io](https://healthchecks.io) or compatible). A beacon is not a message to a
+  person, so it follows every real run, manual ones included.
+- **Email alerts**: point `notify.email` at any SMTP server (Gmail app password, SES,
+  Outlook, Mailgun, a localhost relay). Multiple `to`/`cc`/`bcc` recipients, a display name and
+  a subject prefix are optional niceties; the password lives in `env_file` under the variable
+  named by `password_env` and never travels on a command line. `smtplib: host:465` (or
+  `smtps://`) is implicit TLS, `host:587` upgrades with STARTTLS.
+
+```yaml
+notify:
+  status: [failed, warning]     # what to alert on: ok/success, failed/error, warning
+  only_scheduled: true          # a manual run stays quiet; cron and systemd alert
+  email:
+    enabled: true
+    to: [ops@corp.com, oncall@corp.com]
+    from: backups@host01.example.com
+    from_name: Backups (host01)
+    subject_prefix: "[bucketool]"
+    smtplib: smtp.corp.com:587
+    username: backup@corp.com
+    password_env: SMTP_PASSWORD  # the NAME of a variable in env_file, not the password
+```
+
+  `bucketool.sh test` prints what is switched on and whether this run would have sent;
+  `test --deep` sends one live test mail, but only from a scheduled run (a manual one reports
+  why it skipped). `BUCKETOOL_SCHEDULED=1 ./bucketool.sh test --deep` is the way to prove
+  SMTP works right after setting it up.
 - **Metrics**: with `metrics.textfile_dir`, a `bucketool.prom` file for node_exporter's textfile
   collector: `bucketool_last_success_timestamp_seconds`, `bucketool_last_backup_ok`, `bucketool_backup_bytes`,
   `bucketool_backup_unique_bytes`, `bucketool_backup_objects`, `bucketool_backup_skipped_objects`,
