@@ -6,6 +6,14 @@
     "log_format": "text",
     "audit_log": "/var/log/bucketool-audit/audit.jsonl",
     "metadata": true,
+    "tags": false,
+    "acls": false,
+    "versions": false,
+    "versions_keep": 0,
+    "versions_max_age_days": 0,
+    "split": "none",
+    "parallel": 1,
+    "meta_workers": 16,
     "format": "snapshot",
     "compression_level": 6,
     "zstd_long": true,
@@ -125,13 +133,32 @@
       ]
     },
     {
+      "name": "documents",
+      "endpoint": "minio_prod",
+      "bucket": "documents",
+      "versions": true,
+      "versions_keep": 10,
+      "tags": true,
+      "acls": true
+    },
+    {
+      "name": "datalake",
+      "endpoint": "minio_prod",
+      "bucket": "datalake",
+      "split": "prefix",
+      "parallel": 4,
+      "shard": "1/2"
+    },
+    {
       "name": "minio_all",
       "endpoint": "minio_prod",
       "all_buckets": true,
       "exclude_buckets": [
         "scratch-*",
         "media",
-        "vault"
+        "vault",
+        "documents",
+        "datalake"
       ]
     }
   ],

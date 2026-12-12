@@ -523,5 +523,44 @@ class EnterpriseTests(unittest.TestCase):
         self.assertEqual((rec['command'], rec['exit'], rec['events'][0]['objects']), ('backup', 0, 3))
 
 
+class V13Tests(unittest.TestCase):
+    def test_vpath_is_flat_and_safe(self):
+        p = H.vpath('a/../b c', 'v/1..x')
+        self.assertTrue(p.startswith('versions/'))
+        self.assertEqual(p.count('/'), 3)
+        self.assertNotIn('..', p.split('/')[-1].replace('..', '__') if False else p.split('/')[2])
+        self.assertEqual(H.vpath('k', 'abc'), H.vpath('k', 'abc'))
+
+    def test_tags_xml(self):
+        body = ('<?xml version="1.0"?><Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+                '<Tag><Key>team</Key><Value>ops</Value></Tag><Tag><Key>e&amp;v</Key><Value></Value></Tag>'
+                '</TagSet></Tagging>')
+        self.assertEqual(H._parse_tags(body), {'team': 'ops', 'e&v': ''})
+
+    def test_shard_plan_partitions_folders(self):
+        folders = ['f%d' % i for i in range(40)]
+
+        def plan(shard):
+            import contextlib
+            old = sys.stdin
+            sys.stdin = io.StringIO('\n'.join(folders) + '\n')
+            try:
+                out = capture(H.cmd_shard_plan, 'src', '', shard)
+            finally:
+                sys.stdin = old
+            return [l.split('\x1f') for l in out.splitlines()]
+        a, b, c = plan('1/3'), plan('2/3'), plan('3/3')
+        labels = [r[0] for r in a + b + c]
+        self.assertEqual(len(labels), 41)                    # every folder once, plus the root label
+        self.assertEqual(len(set(labels)), 41)
+        self.assertEqual([r[0] for r in a if r[2] == '1'], ['src__root'])
+        self.assertEqual(plan('2/3'), b)                      # deterministic
+
+    def test_split_label_is_dir_safe(self):
+        self.assertEqual(H.split_label('s', 'photos'), 's__photos')
+        lab = H.split_label('s', 'sp ace/../.x')
+        self.assertTrue(H.NAME_RE.match(lab.split('__', 1)[1]))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

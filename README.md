@@ -193,6 +193,9 @@ unless `env_auth: true`), never on its command line or in `~/.aws`.
 | Secrets managers | Any credential can come from a command (`*_cmd`): Vault, AWS Secrets Manager, GCP Secret Manager, sops, pass, 1Password CLI. Its output is the secret; it is never logged and never on a command line. `*_file` covers systemd `LoadCredential=` and Kubernetes secrets. | `secret_key_cmd: "vault kv get -field=secret_key secret/minio"` |
 | Least privilege | Services run as the `bucketool` account; the config is root-owned and only readable by it. `sudo bucketool …` re-runs itself as that account, so manual runs never leave files the timers cannot use. | `install.sh --user` |
 | Fleet view | `bucketool status` (or `--json`) shows each label's newest good backup, its age, verification, off-site copy and last drill result. With `catalog:` every host publishes that JSON to one central bucket (`hosts/<hostname>.json`) after each run — point a dashboard or a check at it. | `catalog: { enabled, endpoint, bucket, prefix }` |
+| Object tags and ACLs | `tags: true` keeps each object's tags, `acls: true` its ACL (one request per new or changed object; unchanged ones reuse the last backup's). Both are put back after a restore; ACLs only onto the server they came from, since their grantees belong to it. `restore --no-tags` skips them. | `tags: true`, `acls: true` |
+| Object history | `versions: true` keeps older versions and delete markers of a versioned bucket in each snapshot (`versions/`, hardlinked between snapshots: a version never changes, so it is stored once). `restore --versions` replays the history oldest first into a versioned bucket; S3 gives replayed versions new IDs and dates, so the order and contents come back, not the original version IDs. | `versions: true`, `versions_keep`, `versions_max_age_days` |
+| Very large buckets | `split: prefix` turns one bucket into one label per top-level folder, so each folder lists, resumes, verifies and prunes on its own; `parallel: N` runs N of them at once; `shard: "i/n"` lets n hosts share a bucket, each taking a fixed part. `restore --latest <source>` puts every folder back where it was. | `split`, `parallel`, `shard` |
 | Supply chain | `self-update` installs only releases whose `SHA256SUMS` match; following `main` needs `--main --unverified`. | — |
 
 ```bash
@@ -413,13 +416,17 @@ offsite: { enabled: true, endpoint: offsite_s3, bucket: s3-backups, prefix: host
 
 ## Limits
 
-- Object tags, ACLs, non-current object versions and per-object retention settings are not backed up.
-  Object metadata is kept with the rclone engine and the snapshot/tar formats, not with `engine: aws`
-  or `format: zip`; `test` says when a source loses it.
+- Per-object retention (Object Lock) settings are not backed up. Object metadata is kept with the
+  rclone engine and the snapshot/tar formats, not with `engine: aws` or `format: zip`; tags, ACLs and
+  versions need access keys (not `env_auth`), and versions need the snapshot format.
+- Replayed versions get new version IDs and timestamps (S3 assigns them); versions over 5 GB are not
+  replayed.
 - Objects whose names cannot be files (`a` next to `a/b`, `//`, `..`, segments over 255 bytes, line
   breaks) and objects in GLACIER/DEEP_ARCHIVE storage are skipped and listed in `skipped.jsonl`
   (exit 3). `test --deep` reports them up front.
 - Snapshot dedup is per file: a 10 GB object that changes by one byte is stored again.
+- A split source restores as a whole into a bucket; into a directory, restore its labels one by one.
+  `--mode mirror` is refused for split labels (it would delete the other folders).
 - Memory: about 300 MB per million objects during a run.
 
 ## Contributing

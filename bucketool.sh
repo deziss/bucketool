@@ -26,7 +26,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly BUCKETOOL_VERSION="1.2.0"
+readonly BUCKETOOL_VERSION="1.3.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME SCRIPT_DIR
@@ -293,6 +293,15 @@ DEFAULTS = {
     'lock_wait': 3600,
     'part_max_age_days': 7,
     'metadata': True,
+    'tags': False,
+    'acls': False,
+    'versions': False,
+    'versions_keep': 0,
+    'versions_max_age_days': 0,
+    'split': 'none',
+    'shard': '',
+    'parallel': 1,
+    'meta_workers': 16,
     'log_format': 'text',
     'audit_log': '',
     'max_delete_percent': 50,
@@ -314,13 +323,17 @@ CHOICES = {
     'rclone': ('auto', 'native', 'docker'),
     'engine': ('rclone', 'aws'),
     'log_format': ('text', 'json'),
+    'split': ('none', 'prefix'),
 }
 INTS = ('compression_level', 'hash_workers', 'retention_days', 'retention_min_keep', 'keep_daily',
         'keep_weekly', 'keep_monthly', 'keep_yearly', 'transfers', 'checkers', 'timeout',
-        'lock_wait', 'part_max_age_days', 'max_delete_percent')
-BOOLS = ('zstd_long', 'metadata')
+        'lock_wait', 'part_max_age_days', 'max_delete_percent', 'versions_keep', 'versions_max_age_days',
+        'parallel', 'meta_workers')
+BOOLS = ('zstd_long', 'metadata', 'tags', 'acls', 'versions')
 LISTS = ('age_recipients', 'rclone_flags')
-OVERRIDABLE = ('format', 'compression_level', 'zstd_long', 'metadata', 'cache', 'verify', 'retention_days',
+OVERRIDABLE = ('tags', 'acls', 'versions', 'versions_keep', 'versions_max_age_days', 'split', 'shard', 'parallel',
+               'meta_workers',
+               'format', 'compression_level', 'zstd_long', 'metadata', 'cache', 'verify', 'retention_days',
                'retention_min_keep', 'keep_daily', 'keep_weekly', 'keep_monthly', 'keep_yearly',
                'transfers', 'checkers', 'bwlimit', 'max_size', 'encrypt', 'age_recipients',
                'age_recipients_file', 'hash_workers')
@@ -630,6 +643,25 @@ def build_source(cfg, e, d):
     eff.update(norm_settings({k: e[k] for k in OVERRIDABLE if k in e}, w))
     for k in OVERRIDABLE:
         out[k.upper()] = eff[k]
+    if eff['versions'] and eff['format'] != 'snapshot':
+        die('%s: versions: true needs format snapshot (got %s)' % (w, eff['format']))
+    if eff['shard']:
+        m = re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*', str(eff['shard']))
+        if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+            die('%s: shard must look like "1/3" (this host\'s share of N)' % w)
+        if eff['split'] != 'prefix':
+            die('%s: shard needs split: prefix' % w)
+        eff['shard'] = '%d/%d' % (int(m.group(1)), int(m.group(2)))
+    if eff['parallel'] < 1:
+        eff['parallel'] = 1
+    if (eff['tags'] or eff['acls'] or eff['versions']):
+        ep = build_endpoint(find(cfg, 'endpoints', out['ENDPOINT']), d['engine'], need_creds=False)
+        if ep['env_auth']:
+            die('%s: tags, acls and versions need access keys on endpoint %s (env_auth is not supported for them)'
+                % (w, out['ENDPOINT']))
+    for k in ('tags', 'acls', 'versions', 'versions_keep', 'versions_max_age_days', 'split', 'shard', 'parallel',
+              'meta_workers'):
+        out[k.upper()] = eff[k]
     if eff['encrypt'] == 'age':
         if not eff['format'].startswith('tar.'):
             die('%s: encrypt: age needs format tar.zst or tar.gz (got %s)' % (w, eff['format']))
@@ -665,7 +697,8 @@ def source_for_label(cfg, label):
     for e in entries(cfg, 'sources'):
         if e['name'] == label:
             return e, ''
-        if as_bool(e.get('all_buckets', False), 'all_buckets') and label.startswith(e['name'] + '_'):
+        split = str(e.get('split') or '').lower() == 'prefix'
+        if (as_bool(e.get('all_buckets', False), 'all_buckets') or split) and label.startswith(e['name'] + '_'):
             if best is None or len(e['name']) > len(best['name']):
                 best = e
     if best:
@@ -1992,19 +2025,28 @@ def cmd_listing_bytes(listing):
 
 
 # ---------- minimal S3 SigV4 client (bucket settings only) ----------
-def s3_get(ep, bucket, query):
-    """GET /<bucket>?<query> signed with SigV4. Follows one region redirect. Returns (status, body)."""
+def _uri(text, keep_slash):
+    return urllib.parse.quote(text, safe='/~' if keep_slash else '~')
+
+
+def s3_req(ep, method, bucket, key='', query=None, body=b'', headers=None, out_path=None, timeout=120,
+           body_path=None, body_sha256=None):
+    """Signed S3 request. query: list of (name, value). Follows one region redirect.
+    Returns (status, body text or '', headers). With out_path a 200 body is streamed to that file."""
     region = ep['region'] or 'us-east-1'
-    st, body, hdrs = _s3_get_once(ep, bucket, query, region)
-    real = hdrs.get('x-amz-bucket-region', '')
-    if st in (301, 400) and real and real != region:
-        st, body, hdrs = _s3_get_once(ep, bucket, query, real)
-    return st, body
+    args = (ep, method, bucket, key, query or [], body, headers or {}, out_path, timeout)
+    r = _s3_req_once(*args, region, body_path, body_sha256)
+    real = r[2].get('x-amz-bucket-region', '')
+    if r[0] in (301, 400) and real and real != region:
+        r = _s3_req_once(*args, real, body_path, body_sha256)
+    return r
 
 
-def _s3_get_once(ep, bucket, query, region):
+def _s3_req_once(ep, method, bucket, key, query, body, extra, out_path, timeout, region, body_path=None,
+                 body_sha256=None):
     import datetime
     import hmac
+    import ssl
     import urllib.error
     import urllib.request
     if ep['endpoint']:
@@ -2016,32 +2058,63 @@ def _s3_get_once(ep, bucket, query, region):
         # dotted bucket names do not match the wildcard certificate: path style for those
         virtual = '.' not in bucket and (ep['path_style'] in (None, '') or not as_bool(ep['path_style'], 'path_style'))
     if virtual:
-        host, path = '%s.%s' % (bucket, host), '/'
+        host, path = '%s.%s' % (bucket, host), '/' + _uri(key, True)
     else:
-        path = '/%s' % urllib.parse.quote(bucket)
+        path = '/%s' % _uri(bucket, False) + ('/' + _uri(key, True) if key else '')
+    qs = '&'.join('%s=%s' % (_uri(k, False), _uri(v, False)) for k, v in sorted(query))
     now = datetime.datetime.now(datetime.timezone.utc)
     amzdate, day = now.strftime('%Y%m%dT%H%M%SZ'), now.strftime('%Y%m%d')
-    payload = hashlib.sha256(b'').hexdigest()
+    if body_path is not None:
+        # streamed upload: the payload hash comes from the manifest, the file is never loaded whole
+        payload = body_sha256 or sha256_file(body_path)
+        extra = dict(extra, **{'content-length': str(os.path.getsize(body_path))})
+    else:
+        payload = hashlib.sha256(body).hexdigest()
     headers = {'host': host, 'x-amz-content-sha256': payload, 'x-amz-date': amzdate}
+    headers.update({k.lower(): v for k, v in extra.items()})
     if ep['session_token']:
         headers['x-amz-security-token'] = ep['session_token']
     signed = ';'.join(sorted(headers))
-    canon = '\n'.join(['GET', path, query + '=' if '=' not in query else query,
-                       ''.join('%s:%s\n' % (k, headers[k]) for k in sorted(headers)), signed, payload])
+    canon = '\n'.join([method, path, qs, ''.join('%s:%s\n' % (k, str(headers[k]).strip()) for k in sorted(headers)),
+                       signed, payload])
     scope = '%s/%s/s3/aws4_request' % (day, region)
     tosign = '\n'.join(['AWS4-HMAC-SHA256', amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
-    key = ('AWS4' + ep['secret_key']).encode()
+    skey = ('AWS4' + ep['secret_key']).encode()
     for part in (day, region, 's3', 'aws4_request'):
-        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
-    sig = hmac.new(key, tosign.encode(), hashlib.sha256).hexdigest()
+        skey = hmac.new(skey, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(skey, tosign.encode(), hashlib.sha256).hexdigest()
     headers['authorization'] = 'AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s' % (
         ep['access_key'], scope, signed, sig)
-    req = urllib.request.Request('%s://%s%s?%s' % (scheme, host, path, query), headers=headers, method='GET')
+    del headers['host']
+    url = '%s://%s%s%s' % (scheme, host, path, ('?' + qs) if qs else '')
+    fh_body = open(body_path, 'rb') if body_path is not None else None
+    data = fh_body if fh_body is not None else (body if method in ('PUT', 'POST') else None)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    ctx = None
+    if scheme == 'https' and as_bool(ep['options'].get('no_check_certificate', False), 'no_check_certificate'):
+        ctx = ssl._create_unverified_context()
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, r.read().decode('utf-8', 'replace'), {k.lower(): v for k, v in r.headers.items()}
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            hdrs = {k.lower(): v for k, v in r.headers.items()}
+            if out_path is not None and r.status == 200:
+                with open(out_path, 'wb') as fh:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        fh.write(b)
+                return r.status, '', hdrs
+            return r.status, r.read().decode('utf-8', 'replace'), hdrs
     except urllib.error.HTTPError as x:
         return x.code, x.read().decode('utf-8', 'replace'), {k.lower(): v for k, v in (x.headers or {}).items()}
+    finally:
+        if fh_body is not None:
+            fh_body.close()
+
+
+def s3_get(ep, bucket, query):
+    st, body, _ = s3_req(ep, 'GET', bucket, '', [(query, '')], timeout=15)
+    return st, body
 
 
 def _xml_text(body, tag):
@@ -2077,6 +2150,375 @@ def cmd_bucket_status(cfg, epname, bucket, pfx):
             out['ERROR'] = 'cannot read bucket settings from %s: %s' % (ep['endpoint'] or 'AWS', getattr(x, 'reason', x))
     for k, v in out.items():
         emit(pfx + k, v)
+
+
+# ---------- object tags and ACLs ----------
+def _xml_escape(t):
+    return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+
+def _parse_tags(body):
+    import xml.etree.ElementTree as ET
+    out = {}
+    root = ET.fromstring(body)
+    for tag in root.iter():
+        if tag.tag.endswith('}Tag') or tag.tag == 'Tag':
+            k = v = ''
+            for c in tag:
+                if c.tag.endswith('Key'):
+                    k = c.text or ''
+                elif c.tag.endswith('Value'):
+                    v = c.text or ''
+            out[k] = v
+    return out
+
+
+def _side_load(path):
+    out = {}
+    if path and os.path.isfile(path):
+        with gzip.open(path, 'rt', encoding='utf-8') as fh:
+            for line in fh:
+                if line.strip():
+                    r = json.loads(line)
+                    out[r['k']] = r
+    return out
+
+
+def _side_write(path, rows):
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as raw:
+        with gzip.GzipFile(fileobj=raw, mode='wb', compresslevel=6, mtime=0) as gz:
+            for k in sorted(rows):
+                gz.write((json.dumps(rows[k], ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8'))
+    os.replace(tmp, path)
+
+
+def _ep_for(cfg, epname):
+    return build_endpoint(find(cfg, 'endpoints', epname), effective_defaults(cfg)['engine'])
+
+
+def _pool(workers, fn, items):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max(1, int(workers))) as ex:
+        return list(ex.map(fn, items))
+
+
+def cmd_fetch_props(cfg, epname, bucket, prefix, sd, prevdir, outdir, workers, want_tags, want_acls):
+    """Tags/ACLs of new and changed objects (one request each); unchanged ones keep the previous copy."""
+    ep = _ep_for(cfg, epname)
+    pre = prefix.strip('/') + '/' if prefix.strip('/') else ''
+    rows = load_state(sd)['rows']
+    changed = set(read_lines(os.path.join(sd, 'changed.txt')))
+    failed = 0
+    for kind, flag, query in (('tags', want_tags, 'tagging'), ('acls', want_acls, 'acl')):
+        if flag != '1':
+            continue
+        prev = _side_load(os.path.join(prevdir, kind + '.jsonl.gz')) if prevdir else {}
+        result, todo = {}, []
+        for k in rows:
+            if k not in changed and k in prev:
+                result[k] = prev[k]
+            else:
+                todo.append(k)
+
+        def one(k, query=query, kind=kind):
+            try:
+                st, body, _ = s3_req(ep, 'GET', bucket, pre + k, [(query, '')], timeout=30)
+            except Exception as x:  # noqa: BLE001
+                return k, None, str(getattr(x, 'reason', x))
+            if st != 200:
+                return k, None, 'HTTP %d %s' % (st, _xml_text(body, 'Code'))
+            if kind == 'tags':
+                return k, {'k': k, 't': _parse_tags(body)}, ''
+            return k, {'k': k, 'acl': body}, ''
+        errs = []
+        for k, rec, e in _pool(workers, one, todo):
+            if rec is None:
+                errs.append('%s: %s' % (k, e))
+            elif kind == 'acls' or rec['t']:
+                result[k] = rec
+        if errs:
+            failed += len(errs)
+            warn('%d object(s): could not read %s (first: %s)' % (len(errs), kind, errs[0]))
+        _side_write(os.path.join(outdir, kind + '.jsonl.gz'), result)
+        emit('P_' + kind.upper(), len(result))
+    emit('P_FAILED', failed)
+
+
+def cmd_put_props(cfg, epname, bucket, prefix, bdir, sel, workers, want_acls):
+    """Put saved tags (and, on the same server, ACLs) back on restored objects."""
+    ep = _ep_for(cfg, epname)
+    pre = prefix.strip('/') + '/' if prefix.strip('/') else ''
+    keys = set(read_lines(sel))
+    failed = done = 0
+    for kind in ('tags', 'acls'):
+        if kind == 'acls' and want_acls != '1':
+            continue
+        saved = _side_load(os.path.join(bdir, kind + '.jsonl.gz'))
+        items = [saved[k] for k in sorted(keys) if k in saved]
+
+        def one(r, kind=kind):
+            if kind == 'tags':
+                body = ('<Tagging><TagSet>' + ''.join(
+                    '<Tag><Key>%s</Key><Value>%s</Value></Tag>' % (_xml_escape(a), _xml_escape(b))
+                    for a, b in sorted(r['t'].items())) + '</TagSet></Tagging>').encode('utf-8')
+                q = 'tagging'
+            else:
+                body, q = r['acl'].encode('utf-8'), 'acl'
+            import base64
+            md5 = base64.b64encode(hashlib.md5(body).digest()).decode()
+            try:
+                st, rb, _ = s3_req(ep, 'PUT', bucket, pre + r['k'], [(q, '')], body,
+                                   {'content-md5': md5, 'content-type': 'application/xml'}, timeout=30)
+            except Exception as x:  # noqa: BLE001
+                return r['k'], str(getattr(x, 'reason', x))
+            return r['k'], '' if st in (200, 204) else 'HTTP %d %s' % (st, _xml_text(rb, 'Code'))
+        errs = [e for e in _pool(workers, one, items) if e[1]]
+        done += len(items) - len(errs)
+        if errs:
+            failed += len(errs)
+            warn('%d object(s): could not restore %s (first: %s: %s)' % (len(errs), kind, errs[0][0], errs[0][1]))
+    emit('PP_DONE', done)
+    emit('PP_FAILED', failed)
+
+
+# ---------- object versions ----------
+def vpath(key, vid):
+    """versions/<2 hex>/<sha256(key)>/<version id>: flat, no key-shaped paths."""
+    h = hashlib.sha256(key.encode('utf-8', 'surrogateescape')).hexdigest()
+    return os.path.join('versions', h[:2], h, re.sub(r'[^A-Za-z0-9._-]', '_', vid) or 'null')
+
+
+def _list_versions(ep, bucket, prefix):
+    import xml.etree.ElementTree as ET
+    pre = prefix.strip('/') + '/' if prefix.strip('/') else ''
+    out, km, vm = [], '', ''
+    while True:
+        q = [('versions', ''), ('max-keys', '1000')]
+        if pre:
+            q.append(('prefix', pre))
+        if km:
+            q.append(('key-marker', km))
+        if vm:
+            q.append(('version-id-marker', vm))
+        st, body, _ = s3_req(ep, 'GET', bucket, '', q, timeout=60)
+        if st != 200:
+            die('cannot list object versions of %s: HTTP %d %s' % (bucket, st, _xml_text(body, 'Code')))
+        root = ET.fromstring(body)
+        ns = root.tag[:root.tag.index('}') + 1] if root.tag.startswith('{') else ''
+        for el in root:
+            tag = el.tag[len(ns):]
+            if tag not in ('Version', 'DeleteMarker'):
+                continue
+            g = lambda n: (el.find(ns + n).text if el.find(ns + n) is not None else '') or ''
+            key = g('Key')
+            if pre:
+                if not key.startswith(pre):
+                    continue
+                key = key[len(pre):]
+            out.append({'k': key, 'v': g('VersionId') or 'null', 'm': g('LastModified'),
+                        'latest': g('IsLatest') == 'true', 'dm': tag == 'DeleteMarker',
+                        's': int(g('Size') or 0)})
+        if _xml_text(body, 'IsTruncated') != 'true':
+            break
+        km, vm = _xml_text(body, 'NextKeyMarker'), _xml_text(body, 'NextVersionIdMarker')
+        if not km:
+            break
+    return out
+
+
+def cmd_versions_plan(cfg, epname, bucket, prefix, sd, keep, max_age_days, spec_json, prevdir=''):
+    """Which non-current versions and delete markers to keep; writes versions plan to <sd>/versions.json."""
+    ep = _ep_for(cfg, epname)
+    spec = json.loads(spec_json or '{}')
+    rows = load_state(sd)['rows'] if os.path.isfile(state_path(sd)) else {}
+    keep, max_age = int(keep), int(max_age_days)
+    cutoff = (time.time() - max_age * 86400) * 10 ** 9 if max_age > 0 else None
+    by_key = {}
+    for v in _list_versions(ep, bucket, prefix):
+        by_key.setdefault(v['k'], []).append(v)
+    have = set()
+    if prevdir:
+        for r in _side_load(os.path.join(prevdir, 'versions.jsonl.gz')).values():
+            have.update((r['k'], v['v']) for v in r.get('vs', []))
+    plan, nbytes, newbytes = [], 0, 0
+    for k, vs in by_key.items():
+        if key_problem(k):
+            continue
+        # a key kept in the backup, or a deleted one that passes the filters
+        if k not in rows and not (vs and any(x['latest'] and x['dm'] for x in vs) and aws_selected(k, spec)):
+            continue
+        vs.sort(key=lambda x: mtime_ns(x['m']), reverse=True)
+        older = [x for x in vs if not x['latest'] or x['dm']]
+        n = 0
+        for x in older:
+            if x['latest'] and not x['dm']:
+                continue
+            if cutoff is not None and mtime_ns(x['m']) < cutoff:
+                continue
+            if not x['dm']:
+                n += 1
+                if keep and n > keep:
+                    continue
+                nbytes += x['s']
+                if (k, x['v']) not in have:
+                    newbytes += x['s']
+            x['p'] = '' if x['dm'] else vpath(k, x['v'])
+            plan.append(x)
+    with open(os.path.join(sd, 'versions.json'), 'w', encoding='utf-8') as fh:
+        json.dump(plan, fh, ensure_ascii=False)
+    emit('V_COUNT', sum(1 for x in plan if not x['dm']))
+    emit('V_MARKERS', sum(1 for x in plan if x['dm']))
+    emit('V_BYTES', nbytes)
+    emit('V_NEW_BYTES', newbytes)
+
+
+def cmd_versions_fetch(cfg, epname, bucket, prefix, sd, part, prevdir, workers):
+    """Make <part>/versions hold exactly the planned versions (kept ones are hardlinks), write the manifest."""
+    ep = _ep_for(cfg, epname)
+    pre = prefix.strip('/') + '/' if prefix.strip('/') else ''
+    with open(os.path.join(sd, 'versions.json'), encoding='utf-8') as fh:
+        plan = json.load(fh)
+    prev = {}
+    if prevdir:
+        for r in _side_load(os.path.join(prevdir, 'versions.jsonl.gz')).values():
+            for v in r.get('vs', []):
+                prev[(r['k'], v['v'])] = v
+    want = {x['p']: x for x in plan if not x['dm']}
+    vroot = os.path.join(part, 'versions')
+    os.makedirs(vroot, exist_ok=True)
+    for rel, path in walk_files(vroot):
+        x = want.get(os.path.join('versions', rel))
+        if x is None or os.lstat(path).st_size != x['s']:
+            os.unlink(path)                       # not wanted any more, or a partial download
+    prune_empty_dirs(vroot)
+    todo = [x for x in want.values() if not os.path.exists(os.path.join(part, x['p']))]
+
+    def one(x):
+        dst = os.path.join(part, x['p'])
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + '.part'
+        try:
+            st, body, _ = s3_req(ep, 'GET', bucket, pre + x['k'], [('versionId', x['v'])], out_path=tmp, timeout=600)
+        except Exception as e:  # noqa: BLE001
+            return x, str(getattr(e, 'reason', e))
+        if st != 200:
+            return x, 'HTTP %d %s' % (st, _xml_text(body, 'Code'))
+        if os.path.getsize(tmp) != x['s']:
+            os.unlink(tmp)
+            return x, 'size mismatch'
+        os.replace(tmp, dst)
+        return x, ''
+    errs = [e for e in _pool(workers, one, todo) if e[1]]
+    if errs:
+        warn('%d version(s) could not be downloaded (first: %s v%s: %s)' % (len(errs), errs[0][0]['k'],
+                                                                           errs[0][0]['v'], errs[0][1]))
+    failed = {(x['k'], x['v']) for x, _ in errs}
+    recs = {}
+    for x in plan:
+        if (x['k'], x['v']) in failed:
+            continue
+        v = {'v': x['v'], 'm': x['m'], 'dm': x['dm']}
+        if not x['dm']:
+            p = prev.get((x['k'], x['v']))
+            v.update({'s': x['s'], 'p': x['p'],
+                      'h': p['h'] if p and p.get('s') == x['s'] and p.get('h') else sha256_file(os.path.join(part, x['p']))})
+        recs.setdefault(x['k'], {'k': x['k'], 'vs': []})['vs'].append(v)
+    for r in recs.values():
+        r['vs'].sort(key=lambda v: mtime_ns(v['m']))
+    _side_write(os.path.join(part, 'versions.jsonl.gz'), recs)
+    emit('VF_COUNT', sum(1 for r in recs.values() for v in r['vs'] if not v['dm']))
+    emit('VF_FAILED', len(errs))
+    emit('VF_DOWNLOADED', len(todo) - len(errs))
+
+
+def cmd_verify_versions(bdir, full, workers):
+    recs = _side_load(os.path.join(bdir, 'versions.jsonl.gz'))
+    items = [v for r in recs.values() for v in r['vs'] if not v['dm']]
+    probs = []
+
+    def one(v):
+        p = os.path.join(bdir, v['p'])
+        if not os.path.isfile(p):
+            return 'MISSING  version %s' % v['p']
+        if os.path.getsize(p) != v['s']:
+            return 'SIZE     version %s' % v['p']
+        if full == '1' and sha256_file(p) != v['h']:
+            return 'HASH     version %s' % v['p']
+        return ''
+    probs = [e for e in _pool(workers, one, items) if e]
+    for e in probs:
+        print(e)
+    print('checked %d object versions: %s' % (len(items), 'OK' if not probs else '%d problem(s)' % len(probs)))
+    sys.exit(1 if probs else 0)
+
+
+def cmd_put_versions(cfg, epname, bucket, prefix, bdir, prefix_sel, globs_json):
+    """Replay saved history oldest first: PUT each version, DELETE where a delete marker was."""
+    ep = _ep_for(cfg, epname)
+    pre = prefix.strip('/') + '/' if prefix.strip('/') else ''
+    globs = json.loads(globs_json or '[]')
+    psel = prefix_sel.strip('/')
+    recs = _side_load(os.path.join(bdir, 'versions.jsonl.gz'))
+    done = failed = 0
+    for k in sorted(recs):
+        if psel and not (k.startswith(psel + '/') or k == psel):
+            continue
+        if globs and not any(fnmatch.fnmatchcase(k, g) for g in globs):
+            continue
+        for v in recs[k]['vs']:
+            try:
+                if v['dm']:
+                    st, b, _ = s3_req(ep, 'DELETE', bucket, pre + k, timeout=60)
+                else:
+                    if v['s'] > 5 * 1024 ** 3:
+                        warn('%s version %s is over 5 GB: not replayed' % (k, v['v']))
+                        failed += 1
+                        continue
+                    st, b, _ = s3_req(ep, 'PUT', bucket, pre + k, timeout=3600,
+                                      body_path=os.path.join(bdir, v['p']), body_sha256=v.get('h'))
+            except Exception as x:  # noqa: BLE001
+                st, b = 0, str(getattr(x, 'reason', x))
+            if st in (200, 204):
+                done += 1
+            else:
+                failed += 1
+                if failed <= 3:
+                    warn('could not replay %s version %s: %s' % (k, v['v'], b if st == 0 else 'HTTP %d %s' % (st, _xml_text(b, 'Code'))))
+    emit('PV_DONE', done)
+    emit('PV_FAILED', failed)
+
+
+def cmd_versioning_on(cfg, epname, bucket):
+    st, body = s3_get(_ep_for(cfg, epname), bucket, 'versioning')
+    print(_xml_text(body, 'Status') if st == 200 else 'unknown')
+
+
+# ---------- prefix split / shards ----------
+def split_label(name, prefix):
+    lab = re.sub(r'[^A-Za-z0-9._-]', '_', prefix.strip('/'))
+    if lab != prefix.strip('/') or lab.startswith('.'):
+        lab = '%s-%08x' % (lab.lstrip('.') or 'p', __import__('zlib').crc32(prefix.encode('utf-8', 'surrogateescape')))
+    return '%s__%s' % (name, lab)
+
+
+def cmd_shard_plan(name, base_prefix, shard):
+    """stdin: top-level folder names. stdout: label US prefix US root(0/1) for this host's share (US = \\x1f)."""
+    import zlib
+    idx, n = (int(x) for x in shard.split('/')) if shard else (1, 1)
+    base = base_prefix.strip('/')
+    rows = [('%s__root' % name, base, '1')]
+    for line in sys.stdin:
+        d = line.strip().strip('/')
+        if d:
+            rows.append((split_label(name, d), (base + '/' + d) if base else d, '0'))
+    for lab, pfx, root in rows:
+        key = '' if root == '1' else pfx
+        if root == '1' and idx != 1:
+            continue
+        if root == '0' and zlib.crc32(key.encode('utf-8', 'surrogateescape')) % n != idx - 1:
+            continue
+        print('%s\x1f%s\x1f%s' % (lab, pfx, root))
 
 
 # ---------- status (per-label inventory) / audit ----------
@@ -2211,7 +2653,8 @@ def main():
         send_mail(with_cfg(a[1]), a[2])   # credentials resolve inside the helper, never via argv
         return
     cfg_modes = ('defaults', 'section', 'names', 'source', 'target', 'endpoint', 'url-endpoint',
-                 'label-policy', 'discover', 'bucket-owner', 'engines', 'bucket-status')
+                 'label-policy', 'discover', 'bucket-owner', 'engines', 'bucket-status', 'fetch-props',
+                 'put-props', 'versions-plan', 'versions-fetch', 'put-versions', 'versioning')
     if mode in cfg_modes:
         cfg = with_cfg(a[1])
         if mode == 'defaults':
@@ -2244,6 +2687,18 @@ def main():
             cmd_label_policy(cfg, a[2], a[3])
         elif mode == 'discover':
             cmd_discover(cfg, a[2], a[3])
+        elif mode == 'fetch-props':
+            cmd_fetch_props(cfg, *a[2:11])
+        elif mode == 'put-props':
+            cmd_put_props(cfg, *a[2:9])
+        elif mode == 'versions-plan':
+            cmd_versions_plan(cfg, *a[2:10])
+        elif mode == 'versions-fetch':
+            cmd_versions_fetch(cfg, *a[2:9])
+        elif mode == 'put-versions':
+            cmd_put_versions(cfg, *a[2:8])
+        elif mode == 'versioning':
+            cmd_versioning_on(cfg, a[2], a[3])
         elif mode == 'bucket-status':
             cmd_bucket_status(cfg, a[2], a[3], a[4])
         elif mode == 'bucket-owner':
@@ -2275,6 +2730,8 @@ def main():
         'status': lambda: cmd_status(a[1], a[2], a[3], a[4] if len(a) > 4 else 'text'),
         'event': lambda: cmd_event(a[1], a[2:]),
         'audit': lambda: cmd_audit(a[1], a[2], a[3:]),
+        'shard-plan': lambda: cmd_shard_plan(a[1], a[2], a[3]),
+        'verify-versions': lambda: cmd_verify_versions(a[1], a[2], a[3]),
         'first-key': lambda: print(min(classify(load_listing(a[1]))[0], default='')),
         'aws-listing': lambda: cmd_aws_listing(a[1], a[2], a[3], a[4]),
         'aws-sync-args': lambda: cmd_aws_sync_args(a[1], a[2], a[3], a[4]),
@@ -2310,6 +2767,8 @@ RC_RETRIES=5                 # rclone --retries / aws max attempts (test lowers 
 RC_LL_RETRIES=20
 ALLOW_SHRINK=false
 FORCE=false
+R_VERSIONS=false             # restore: replay object history
+R_NO_TAGS=false              # restore: leave tags/ACLs alone
 WORST=0                      # 0 ok, 3 warnings, 1 failure — the exit status of a multi-source run
 
 BOOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bucketool.XXXXXXXX")"
@@ -2575,12 +3034,12 @@ rclone_run() {
     [[ -n $bw ]] && f+=(--bwlimit "$bw")
     if $VERBOSE; then f+=(-v); else f+=(-q); fi
     f+=(${CFG_RCLONE_FLAGS[@]+"${CFG_RCLONE_FLAGS[@]}"})
-    : >"$RUNDIR/rclone.err"
-    if $VERBOSE; then rclone_exec "$@" "${f[@]}" 2> >(tee "$RUNDIR/rclone.err" >&2)
-    else rclone_exec "$@" "${f[@]}" 2>"$RUNDIR/rclone.err"; fi
+    : >"${ERR_FILE:-$RUNDIR/rclone.err}"
+    if $VERBOSE; then rclone_exec "$@" "${f[@]}" 2> >(tee "${ERR_FILE:-$RUNDIR/rclone.err}" >&2)
+    else rclone_exec "$@" "${f[@]}" 2>"${ERR_FILE:-$RUNDIR/rclone.err}"; fi
 }
 
-rclone_err() { grep -v '^[[:space:]]*$' "$RUNDIR/rclone.err" 2>/dev/null | tail -3 | tr '\n' ' ' || true; }
+rclone_err() { grep -v '^[[:space:]]*$' "${ERR_FILE:-$RUNDIR/rclone.err}" 2>/dev/null | tail -3 | tr '\n' ' ' || true; }
 
 declare -A EP_CACHE=()
 use_endpoint() {  # use_endpoint <endpoint-name> <REMOTE> <PFX>   (resolved once per run, kept in memory)
@@ -2645,7 +3104,7 @@ aws_exec() {  # aws_exec <role> [--stdin] args...   credentials exported only in
     [[ ${1:-} == --stdin ]] && { stdin=true; shift; }
     resolve_aws
     local p cfgf ps bw ep_url
-    p="$(role_pfx "$role")"; cfgf="$RUNDIR/aws-$role.cfg"; ps="$(gv "${p}PATH_STYLE")"
+    p="$(role_pfx "$role")"; cfgf="$RUNDIR/aws-$role.$BASHPID.cfg"; ps="$(gv "${p}PATH_STYLE")"
     bw="$(aws_bw "${X_BWLIMIT:-$CFG_BWLIMIT}")"; ep_url="$(gv "${p}EPURL")"
     {
         echo '[default]'
@@ -2681,9 +3140,9 @@ aws_exec() {  # aws_exec <role> [--stdin] args...   credentials exported only in
 }
 
 aws_run() {  # aws_run <role> args...   stderr kept for error summaries
-    : >"$RUNDIR/rclone.err"
-    if $VERBOSE; then aws_exec "$@" 2> >(tee "$RUNDIR/rclone.err" >&2)
-    else aws_exec "$@" 2>"$RUNDIR/rclone.err"; fi
+    : >"${ERR_FILE:-$RUNDIR/rclone.err}"
+    if $VERBOSE; then aws_exec "$@" 2> >(tee "${ERR_FILE:-$RUNDIR/rclone.err}" >&2)
+    else aws_exec "$@" 2>"${ERR_FILE:-$RUNDIR/rclone.err}"; fi
 }
 
 aws_s3() {  # aws_s3 <role> <s3-subcommand> args...
@@ -2753,11 +3212,13 @@ joinp() { local a="${1%/}" b="${2#/}"; printf '%s' "${a:+$a${b:+/}}$b"; }
 
 aws_spec() {  # the source's filters as JSON for the aws engine
     local mx=""
+    local -a rootx=()
+    [[ ${SPLIT_ROOT:-0} == 1 ]] && rootx=('*/?*')         # split root label: top-level objects only (a 'dir/' key stays, and is reported)
     [[ -n ${SRC_MAX_SIZE:-} ]] && mx="$(to_bytes "$SRC_MAX_SIZE")"
     python3 -c 'import json,sys
 a=sys.argv[1:]; i=a.index("--"); j=a.index("--", i + 1)
 print(json.dumps({"max_size": int(a[0]) if a[0] not in ("", "-1") else None, "include": a[1:i], "exclude": a[i+1:j]}))' \
-        "$mx" ${SRC_INCLUDE[@]+"${SRC_INCLUDE[@]}"} -- ${SRC_EXCLUDE[@]+"${SRC_EXCLUDE[@]}"} --
+        "$mx" ${SRC_INCLUDE[@]+"${SRC_INCLUDE[@]}"} -- ${SRC_EXCLUDE[@]+"${SRC_EXCLUDE[@]}"} ${rootx[@]+"${rootx[@]}"} --
 }
 
 s3_list() {  # s3_list <role> <bucket> <prefix> <out> [filtered] -> lsjson-shaped file, keys relative to prefix
@@ -2932,8 +3393,10 @@ s3_put_dir() {  # s3_put_dir <role> <local-dir> <bucket> <prefix> [exclude-data]
 
 s3_subdirs() {  # s3_subdirs <role> <bucket> <prefix>  -> immediate "folder" names
     if [[ $(eng "$1") == aws ]]; then
-        aws_run "$1" s3api list-objects-v2 --bucket "$2" --prefix "$3/" --delimiter / --output json >"$RUNDIR/dirs.raw" \
-            && cfgpy aws-prefixes "$RUNDIR/dirs.raw"
+        local -a pa=()
+        [[ -n $3 ]] && pa=(--prefix "$3/")
+        aws_run "$1" s3api list-objects-v2 --bucket "$2" ${pa[@]+"${pa[@]}"} --delimiter / --output json >"$RUNDIR/dirs.$BASHPID.raw" \
+            && cfgpy aws-prefixes "$RUNDIR/dirs.$BASHPID.raw"
     else
         rclone_run lsf --dirs-only "$(rpath "$1" "$2" "$3")" 2>/dev/null | sed 's#/$##'
     fi
@@ -3165,7 +3628,10 @@ verify_backup() {  # verify_backup <backup-dir> <none|quick|full> [report-file] 
     fi
     case "$fmt" in
         snapshot)
-            cfgpy verify-tree "$b" "$b/data" "$full" "$CFG_HASH_WORKERS" "$(dirname "$b")" "" "$rep" || rc=1 ;;
+            cfgpy verify-tree "$b" "$b/data" "$full" "$CFG_HASH_WORKERS" "$(dirname "$b")" "" "$rep" || rc=1
+            if [[ -f $b/versions.jsonl.gz ]]; then
+                cfgpy verify-versions "$b" "$full" "$CFG_HASH_WORKERS" || rc=1
+            fi ;;
         zip)
             archive="$(find_archive "$b")" || { err "no archive in $b"; return 1; }
             cfgpy verify-zip "$archive" "$b/manifest.jsonl.gz" "$full" "$rep" || rc=1 ;;
@@ -3203,6 +3669,7 @@ filter_flags() {  # rclone filter flags from the source's include/exclude
     for p in ${SRC_EXCLUDE[@]+"${SRC_EXCLUDE[@]}"}; do FILT+=(--filter "- $p"); done
     for p in ${SRC_INCLUDE[@]+"${SRC_INCLUDE[@]}"}; do FILT+=(--filter "+ $p"); done
     (( ${#SRC_INCLUDE[@]} )) && FILT+=(--filter "- **")
+    [[ ${SPLIT_ROOT:-0} == 1 ]] && FILT=(--filter "- */**" ${FILT[@]+"${FILT[@]}"})
     [[ -n $SRC_MAX_SIZE ]] && FILT+=(--max-size "$SRC_MAX_SIZE")
     return 0
 }
@@ -3229,6 +3696,10 @@ prepare_snapshot_part() {  # sets PART; reuses an interrupted run when that is s
         else
             mkdir -p "$PART/data"
         fi
+    fi
+    if [[ ! -d $PART/versions && -n $prev && -d $prev/versions ]]; then
+        cp -al "$prev/versions" "$PART/versions.tmp" && mv "$PART/versions.tmp" "$PART/versions" \
+            || die "cp -al of versions failed"
     fi
 }
 
@@ -3312,6 +3783,23 @@ backup_label() {  # backup_label <source-name> <bucket> <label>   (SRC_* loaded;
 
     # 7. hashes + manifest
     cfg_eval finalize "$work" "$data" "$PART" "$CFG_HASH_WORKERS" "$mode"
+    local prop_warn=0 v_count=0 n_tags=0
+    if [[ $SRC_TAGS == true || $SRC_ACLS == true ]]; then
+        log "$label: reading $( [[ $SRC_TAGS == true ]] && echo tags)$( [[ $SRC_TAGS == true && $SRC_ACLS == true ]] && echo ' and ')$( [[ $SRC_ACLS == true ]] && echo ACLs) of new and changed objects"
+        cfg_eval fetch-props "$CONFIG" "$SRC_ENDPOINT" "$bucket" "$SRC_PREFIX" "$work" "$prev" "$PART" "$SRC_META_WORKERS" \
+            "$([[ $SRC_TAGS == true ]] && echo 1 || echo 0)" "$([[ $SRC_ACLS == true ]] && echo 1 || echo 0)"
+        (( P_FAILED > 0 )) && prop_warn=1
+        n_tags="${P_TAGS:-0}"
+    fi
+    if [[ $SRC_VERSIONS == true ]]; then
+        cfg_eval versions-plan "$CONFIG" "$SRC_ENDPOINT" "$bucket" "$SRC_PREFIX" "$work" "$SRC_VERSIONS_KEEP" \
+            "$SRC_VERSIONS_MAX_AGE_DAYS" "$(aws_spec)" "$prev"
+        log "$label: $V_COUNT older version(s) and $V_MARKERS delete marker(s) to keep, $(human "$V_NEW_BYTES") new"
+        disk_guard "$ldir" "$V_NEW_BYTES" 0 "$label versions" || exit 1
+        cfg_eval versions-fetch "$CONFIG" "$SRC_ENDPOINT" "$bucket" "$SRC_PREFIX" "$work" "$PART" "$prev" "$SRC_META_WORKERS"
+        (( VF_FAILED > 0 )) && prop_warn=1
+        v_count="$VF_COUNT"
+    fi
     local archive_bytes=0 archive=""
     if [[ $mode == cache ]]; then
         log "$label: packing $SRC_FORMAT${SRC_ENCRYPT/none/} archive"
@@ -3323,6 +3811,8 @@ backup_label() {  # backup_label <source-name> <bucket> <label>   (SRC_* loaded;
         cd "$PART"
         local -a f=(manifest.jsonl.gz)
         [[ -f skipped.jsonl ]] && f+=(skipped.jsonl)
+        local side
+        for side in tags.jsonl.gz acls.jsonl.gz versions.jsonl.gz; do [[ -f $side ]] && f+=("$side"); done
         [[ -n $archive ]] && f+=("$(basename "$archive")")
         sha256sum -- "${f[@]}" >SHA256SUMS
     )
@@ -3333,6 +3823,7 @@ backup_label() {  # backup_label <source-name> <bucket> <label>   (SRC_* loaded;
     local b="$ldir/$ts"
     cfgpy meta-set "$b/meta.json" "tool=bucketool" "version=$BUCKETOOL_VERSION" "label=$label" "source=$name" \
         "endpoint=$SEP_URL" "endpoint_id=$SEP_ID" "bucket=$bucket" "prefix=$SRC_PREFIX" "format=$SRC_FORMAT" \
+        "split_prefix=${SPLIT_REL:-}" "tags=$n_tags" "versions=$v_count" \
         "encrypted=$([[ $SRC_ENCRYPT == age ]] && echo true || echo false)" "created=$ts" "started=$started" \
         "finished=$(now_utc)" "finished_epoch=$(date +%s)" "duration_s=$(( SECONDS - t0 ))" \
         "objects=$F_OBJECTS" "bytes=$F_BYTES" "markers=$F_MARKERS" "new=$F_NEW" "changed=$F_CHANGED" \
@@ -3355,7 +3846,7 @@ backup_label() {  # backup_label <source-name> <bucket> <label>   (SRC_* loaded;
         if (( ost == 2 )); then st=1          # immutability policy not met: an alert, not a footnote
         elif (( ost != 0 )); then warn "$label: off-site copy failed: $(rclone_err)"; st=3; fi
     fi
-    (( F_SKIPPED > 0 || F_WARNINGS > 0 )) && (( st == 0 )) && st=3
+    (( F_SKIPPED > 0 || F_WARNINGS > 0 || prop_warn > 0 )) && (( st == 0 )) && st=3
     event type=backup "label=$label" "backup=$ts" "source=$name" "bucket=$bucket" "objects=$F_OBJECTS" \
         "bytes=$F_BYTES" "skipped=$F_SKIPPED" "verify=$SRC_VERIFY-ok" "status=$st"
     local extra=""
@@ -3380,16 +3871,51 @@ backup_source() {  # backup_source <source-name>   (one subshell per label)
     else
         buckets=("$SRC_BUCKET")
     fi
+    # one job per label, fields split by \x1f (not a tab: read collapses empty whitespace-separated fields):
+    # label, bucket, prefix, root-only, prefix relative to the source's
+    local -a jobs=()
     for b in "${buckets[@]}"; do
         local label="$name"
         [[ $SRC_ALL_BUCKETS == true ]] && label="${name}_$b"
-        set +e
-        ( trap kill_container EXIT; set -e; backup_label "$name" "$b" "$label" )
-        st=$?
-        set -e
-        (( st == 0 || st == 3 )) || { err "$label: backup FAILED"; event type=backup "label=$label" status=1; }
-        printf '%s\t%s\n' "$label" "$st" >>"$RUNDIR/results.tsv"
+        if [[ $SRC_SPLIT == prefix ]]; then
+            local -a dirs=()
+            mapfile -t dirs < <(s3_subdirs SRC "$b" "$SRC_PREFIX")
+            local l p r
+            while IFS=$'\x1f' read -r l p r; do
+                [[ -n $l ]] && jobs+=("$l"$'\x1f'"$b"$'\x1f'"$p"$'\x1f'"$r"$'\x1f'"${p#"${SRC_PREFIX:+$SRC_PREFIX/}"}")
+            done < <(printf '%s\n' ${dirs[@]+"${dirs[@]}"} | cfgpy shard-plan "$label" "$SRC_PREFIX" "$SRC_SHARD")
+            log "$name: split $b${SRC_PREFIX:+/$SRC_PREFIX} into ${#dirs[@]} folder(s)${SRC_SHARD:+, this host takes shard $SRC_SHARD}"
+        else
+            jobs+=("$label"$'\x1f'"$b"$'\x1f'"$SRC_PREFIX"$'\x1f'"0"$'\x1f'"")
+        fi
     done
+    local j jl jb jp jr js
+    for j in ${jobs[@]+"${jobs[@]}"}; do
+        IFS=$'\x1f' read -r jl jb jp jr js <<<"$j"
+        [[ $jr == 1 ]] && js=""
+        if (( SRC_PARALLEL > 1 )); then
+            while (( $(jobs -rp | wc -l) >= SRC_PARALLEL )); do wait -n || true; done
+            run_label "$name" "$jb" "$jl" "$jp" "$jr" "$js" &
+        else
+            run_label "$name" "$jb" "$jl" "$jp" "$jr" "$js"
+        fi
+    done
+    wait || true
+}
+
+run_label() {  # run_label <source> <bucket> <label> <prefix> <root-only 0|1> <split-relative-prefix>
+    local name="$1" b="$2" label="$3" st
+    set +e
+    (
+        trap kill_container EXIT; set -e
+        SRC_PREFIX="$4"; SPLIT_ROOT="$5"; SPLIT_REL="$6"; ERR_FILE="$RUNDIR/$label.err"
+        backup_label "$name" "$b" "$label"
+    )
+    st=$?
+    set -e
+    (( st == 0 || st == 3 )) || { err "$label: backup FAILED"; event type=backup "label=$label" status=1; }
+    printf '%s\t%s\n' "$label" "$st" >>"$RUNDIR/results.tsv"
+    return 0
 }
 
 cmd_backup() {
@@ -3641,9 +4167,19 @@ load_target() {  # load_target <name> -> TGT_*, DST remote, DEP_*
     use_endpoint "$TGT_ENDPOINT" DST DEP_
 }
 
+# split backups hold keys relative to their folder: put them back under it
+apply_split_prefix() {  # apply_split_prefix <backup-dir>   (after load_target)
+    [[ ${R_PREFIX_SET:-0} == 1 ]] && return 0
+    local sp; sp="$(cfgpy meta-get "$1" split_prefix)"
+    [[ -n $sp ]] && TGT_PREFIX="$(joinp "$TGT_PREFIX" "$sp")"
+    return 0
+}
+
 verify_target() {  # verify_target <backup-dir> <target> <sel-file> <quick|full> <local-copy-dir>
     local b="$1" sel="$3" level="$4" local_dir="$5" rep
+    local keep_prefix="$TGT_PREFIX"
     load_target "$2"
+    if [[ ${R_PREFIX_SET:-0} == 1 ]]; then TGT_PREFIX="$keep_prefix"; else apply_split_prefix "$b"; fi
     rep="$CFG_BACKUP_DIR/reports/target_${2}_$(date -u +%Y%m%dT%H%M%SZ).txt"
     s3_list DST "$TGT_BUCKET" "$TGT_PREFIX" "$RUNDIR/target.json" \
         || { err "cannot list target $2: $(rclone_err)"; return 1; }
@@ -3708,7 +4244,11 @@ restore_core() {
                 || die "target $target writes into bucket '$TGT_BUCKET' that source '$owner' backs up — pass --force-source if that is really intended"
             # back into a source bucket: put the objects back under the prefix they came from
             local mpre; mpre="$(cfgpy meta-get "$b" prefix)"
-            if [[ -z $TGT_PREFIX && -n $mpre ]]; then TGT_PREFIX="$mpre"; dest="$(target_root)"; fi
+            if [[ -z $TGT_PREFIX && -n $mpre ]]; then TGT_PREFIX="$mpre"; dest="$(target_root)"; R_PREFIX_SET=1; fi
+        fi
+        apply_split_prefix "$b"; dest="$(target_root)"
+        if [[ $mode == mirror && -n $(cfgpy meta-get "$b" split_prefix)$( [[ $label == *__root ]] && echo r) ]]; then
+            die "--mode mirror is not available for split (per-folder) backups: it would delete the other folders"
         fi
         if $DRY_RUN; then
             ok "dry run: would $mode-restore $S_COUNT object(s) ($(human "$S_BYTES")) into $DEP_URL $dest"
@@ -3769,12 +4309,29 @@ restore_core() {
         return 0
     fi
 
+    if $R_VERSIONS; then
+        [[ -f $b/versions.jsonl.gz ]] || die "$label/$(basename "$b") holds no object versions (source without versions: true)"
+        [[ "$(cfgpy versioning "$CONFIG" "$TGT_ENDPOINT" "$TGT_BUCKET")" == Enabled ]] \
+            || die "--versions needs versioning enabled on the target bucket $TGT_BUCKET"
+        log "replaying object history (older versions and delete markers, oldest first)"
+        cfg_eval put-versions "$CONFIG" "$TGT_ENDPOINT" "$TGT_BUCKET" "$TGT_PREFIX" "$b" "$prefix" \
+            "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${globs[@]+"${globs[@]}"})"
+        ok "replayed $PV_DONE version event(s)"
+        (( PV_FAILED == 0 )) || warn "$PV_FAILED version event(s) could not be replayed"
+    fi
     s3_upload DST "$R_SRCDIR" "$R_SEL" "$TGT_BUCKET" "$TGT_PREFIX" "$mode" "$prefix" \
         || die "restore failed: $(rclone_err)"
     local m
     while IFS= read -r m; do
         [[ -n $m ]] && { s3_marker DST "$TGT_BUCKET" "$TGT_PREFIX" "$m" || warn "cannot recreate folder marker $m"; }
     done <"$R_SEL.markers"
+    if ! $R_NO_TAGS && [[ -f $b/tags.jsonl.gz || -f $b/acls.jsonl.gz ]]; then
+        local same=0
+        [[ -f $b/acls.jsonl.gz && "$(cfgpy meta-get "$b" endpoint_id)" == "$DEP_ID" ]] && same=1
+        [[ -f $b/acls.jsonl.gz && $same == 0 ]] && warn "ACLs are not restored onto another server (their grantees belong to the source)"
+        cfg_eval put-props "$CONFIG" "$TGT_ENDPOINT" "$TGT_BUCKET" "$TGT_PREFIX" "$b" "$R_SEL" "$CFG_META_WORKERS" "$same"
+        log "restored tags/ACLs on $PP_DONE object(s)"
+    fi
     ok "restored $S_COUNT object(s) into $DEP_URL $dest"
     event type=restore "label=$label" "backup=$(basename "$b")" "target=$target" "bucket=$TGT_BUCKET" \
         "prefix=$TGT_PREFIX" "mode=$mode" "objects=$S_COUNT" "bytes=$S_BYTES"
@@ -3786,6 +4343,7 @@ restore_core() {
 cmd_restore() {
     local latest="" at="" file="" target="" todir="" prefix="" mode=merge create=false vlevel="" force=false
     local -a globs=()
+    R_VERSIONS=false; R_NO_TAGS=false
     while (( $# )); do
         case "$1" in
             --latest)  latest="$2"; shift 2 ;;
@@ -3799,6 +4357,8 @@ cmd_restore() {
             --create)  create=true; shift ;;
             --verify)  vlevel="$2"; shift 2 ;;
             --force-source) force=true; shift ;;
+            --versions) R_VERSIONS=true; shift ;;
+            --no-tags) R_NO_TAGS=true; shift ;;
             *) die "restore: unknown option $1" ;;
         esac
     done
@@ -3808,6 +4368,27 @@ cmd_restore() {
     [[ -n $at && -z $latest ]] && die "restore: --at needs --latest NAME"
     lock global shared
     resolve_engines
+    if [[ -n $todir ]] && $R_VERSIONS; then die "--versions restores into a bucket, not --to-dir"; fi
+    # a split source: restore every folder label of it, each back under its own folder
+    if [[ -n $latest && -z $file ]]; then
+        local -a labs=()
+        mapfile -t labs < <(resolve_labels "$latest")
+        if (( ${#labs[@]} > 1 )) && [[ $(printf '%s\n' "${labs[@]}" | grep -c -- '__') == "${#labs[@]}" ]]; then
+            [[ -n $target ]] || die "restore of a split source into a directory: restore its labels one by one"
+            local lab rc=0
+            for lab in "${labs[@]}"; do
+                if [[ -n $at ]]; then R_BACKUP="$(cfgpy pick "$CFG_BACKUP_DIR/$lab" at "$at")"
+                else R_BACKUP="$(cfgpy pick "$CFG_BACKUP_DIR/$lab" good)"; fi
+                [[ -n $R_BACKUP ]] || { warn "$lab: no good backup${at:+ at or before $at}"; rc=3; continue; }
+                if [[ "$(cfgpy meta-get "$R_BACKUP" objects)" == 0 && "$(cfgpy meta-get "$R_BACKUP" markers)" == 0 ]]; then
+                    log "$lab: empty folder, nothing to restore"; continue
+                fi
+                [[ -n $vlevel ]] || vlevel=quick
+                restore_core "$target" "" "$prefix" "$mode" "$create" "$vlevel" "$force" ${globs[@]+"${globs[@]}"}
+            done
+            return $rc
+        fi
+    fi
     pick_backup "$latest" "$at" "$file"
     if [[ -z $vlevel ]]; then
         vlevel=quick
@@ -4201,6 +4782,7 @@ COMMANDS
           -t TARGET | --to-dir DIR
           [--at DATE] [--prefix P] [--include GLOB]... [--mode merge|mirror|skip-existing]
           [--create] [--verify none|quick|full] [--force-source]
+          [--versions] [--no-tags]   replay object history / skip restoring tags
   drill [NAME] [-t SCRATCH]      Restore the newest backup into a scratch target, verify it fully,
                                  clean up, report RPO/RTO
   status [--json]                Newest good backup, age, verify, off-site and drill result per label

@@ -82,6 +82,12 @@ curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" -X PU
 curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" -X PUT --data-binary 'evil' \
      -H 'x-amz-meta-mode: 104755' -H 'x-amz-meta-uid: 0' "http://127.0.0.1:$PORT/media/meta/evil"
 mc mb -q e2e/catalog-bkt >/dev/null
+# a versioned bucket with history, a deleted key and tags
+mc mb -q e2e/vers >/dev/null && mc version enable -q e2e/vers >/dev/null
+for i in 1 2 3; do echo "doc version $i" >"$W/seed/doc$i"; mc cp -q "$W/seed/doc$i" e2e/vers/doc.txt >/dev/null; done
+echo gone >"$W/seed/gone"; mc cp -q "$W/seed/gone" e2e/vers/gone.txt >/dev/null; mc rm -q e2e/vers/gone.txt >/dev/null
+mc tag set -q e2e/vers/doc.txt "team=ops&env=prod" >/dev/null
+mc mb -q e2e/vers-restore >/dev/null && mc version enable -q e2e/vers-restore >/dev/null
 mc mb -q --with-lock e2e/locked >/dev/null && mc retention set -q --default GOVERNANCE 1d e2e/locked >/dev/null
 ok "seeded media ($(mc ls -r e2e/media | wc -l) objects incl. edge cases)"
 
@@ -151,6 +157,22 @@ sources:
     endpoint: local
     all_buckets: true
     include_buckets: ["other"]
+  - name: vers
+    endpoint: local
+    bucket: vers
+    tags: true
+    acls: true
+    versions: true
+  - name: media_split
+    endpoint: local
+    bucket: media
+    split: prefix
+    parallel: 3
+  - name: media_shard
+    endpoint: local
+    bucket: media
+    split: prefix
+    shard: "2/2"
 EOF
 if $AGE_OK; then cat >>"$W/bucketool.yml" <<EOF
   - name: media_age
@@ -168,6 +190,9 @@ targets:
   scratch:   { endpoint: local, bucket: scratch, create: true, scratch: true }
   notscratch: { endpoint: local, bucket: restore-a }
   intosource: { endpoint: local, bucket: media }
+  vers_r:    { endpoint: local, bucket: vers-restore }
+  plain_r:   { endpoint: local, bucket: plain-restore, create: true }
+  split_r:   { endpoint: local, bucket: split-restore, create: true }
 EOF
 chmod 600 "$W/bucketool.env"
 
@@ -295,6 +320,50 @@ step "shrink guard"
 mc rm -q e2e/other/o.txt >/dev/null
 expect 1 "empty listing after a non-empty backup is refused" -- s3 backup srv
 expect 0 "--allow-shrink accepts it" -- s3 --allow-shrink backup srv
+
+step "tags, ACLs, object versions"
+expect 0 "backup vers (tags, acls, versions)" -- s3 backup vers
+V1="$(ls -d "$W"/backup/vers/2*Z | tail -1)"
+python3 - "$V1" <<'PY' && ok "history saved: 2 older versions of doc.txt, deleted gone.txt with its delete marker" || bad "versions manifest"
+import gzip,json,sys,os
+b=sys.argv[1]
+v={json.loads(l)["k"]:json.loads(l) for l in gzip.open(b+"/versions.jsonl.gz","rt")}
+doc=[x for x in v["doc.txt"]["vs"] if not x["dm"]]
+gone=v["gone.txt"]["vs"]
+ok = len(doc)==2 and all(os.path.isfile(os.path.join(b,x["p"])) for x in doc) and any(x["dm"] for x in gone) and any(not x["dm"] for x in gone)
+sys.exit(0 if ok else 1)
+PY
+python3 -c 'import gzip,json,sys; t={json.loads(l)["k"]:json.loads(l)["t"] for l in gzip.open(sys.argv[1]+"/tags.jsonl.gz","rt")}; sys.exit(0 if t.get("doc.txt")=={"team":"ops","env":"prod"} else 1)' "$V1" \
+    && ok "object tags saved" || bad "tags.jsonl.gz"
+[[ -f $V1/acls.jsonl.gz ]] && ok "object ACLs saved" || bad "acls.jsonl.gz missing"
+expect 0 "verify vers --full (objects and versions)" -- s3 verify --latest vers --full
+sleep 1.2
+expect 0 "second backup of vers" -- s3 backup vers
+V2="$(ls -d "$W"/backup/vers/2*Z | tail -1)"
+vf="$(python3 -c 'import gzip,json,sys; print([x["p"] for l in gzip.open(sys.argv[1]+"/versions.jsonl.gz","rt") for x in json.loads(l)["vs"] if not x["dm"]][0])' "$V2")"
+[[ $(stat -c %i "$V1/$vf") == $(stat -c %i "$V2/$vf") ]] && ok "unchanged versions are hardlinked between snapshots" || bad "versions not hardlinked"
+expect 1 "--versions refuses a bucket without versioning" -- s3 restore --latest vers -t plain_r --versions --create
+expect 0 "restore --versions replays the history" -- s3 restore --latest vers -t vers_r --versions
+nver="$(mc ls --versions e2e/vers-restore/doc.txt | wc -l)"
+[[ $nver == 3 ]] && ok "doc.txt has its 3 versions again" || bad "doc.txt versions after restore: $nver"
+[[ "$(mc cat e2e/vers-restore/doc.txt)" == "doc version 3" ]] && ok "current version is the newest" || bad "current doc.txt: $(mc cat e2e/vers-restore/doc.txt)"
+grep -q 'DEL' <<<"$(mc ls --versions e2e/vers-restore/gone.txt)" && ok "deleted key restored as history + delete marker" || bad "gone.txt history"
+grep -q 'team' <<<"$(mc tag list e2e/vers-restore/doc.txt)" && ok "tags restored" || bad "tags not restored: $(mc tag list e2e/vers-restore/doc.txt 2>&1)"
+
+step "split by prefix, shards, parallel labels"
+expect 3 "backup media_split (one label per folder, 3 in parallel)" -- s3 backup media_split
+for l in media_split__root media_split__photos media_split__meta; do
+    [[ -n $(ls -d "$W/backup/$l"/2*Z 2>/dev/null) ]] && ok "label $l" || bad "label $l missing"
+done
+ls -d "$W"/backup/media_split__sp_ace-* >/dev/null 2>&1 && ok "folder with a space gets a safe label" || bad "no label for 'sp ace'"
+python3 -c 'import gzip,json,sys; k=[r["k"] for r in map(json.loads, gzip.open(sys.argv[1],"rt")) if not r.get("d")]; sys.exit(0 if "plain.txt" in k and not any("/" in x for x in k) else 1)' \
+    "$(ls -d "$W"/backup/media_split__root/2*Z | tail -1)/manifest.jsonl.gz" && ok "root label holds only top-level objects" || bad "root label content"
+expect 0 "restore a split source back into one bucket" -- s3 restore --latest media_split -t split_r --create
+for k in plain.txt photos/a.jpg "sp ace/unié.txt" meta/doc; do
+    mc stat "e2e/split-restore/$k" >/dev/null 2>&1 && ok "split restore: $k at its full key" || bad "split restore missing $k"
+done
+expect 0 "backup media_shard (shard 2/2)" -- s3 backup media_shard
+[[ ! -d $W/backup/media_shard__root ]] && ok "shard 2/2 leaves the root label to shard 1" || bad "shard 2/2 took the root label"
 
 step "drill"
 expect 1 "drill refuses a non-scratch target" -- s3 drill media -t notscratch

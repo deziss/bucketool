@@ -12,6 +12,14 @@ defaults:
   log_format: text                  # text | json (one JSON object per line, for Loki/ELK/Splunk)
   audit_log: /var/log/bucketool-audit/audit.jsonl   # one JSON record per run: who, what, result ("" = off)
   metadata: true                    # keep Content-Type, Cache-Control, user metadata (rclone engine)
+  tags: false                       # keep object tags (one extra request per new/changed object)
+  acls: false                       # keep object ACLs (restored only onto the same server)
+  versions: false                   # keep older object versions + delete markers (snapshot format)
+  versions_keep: 0                  # ... at most N older versions per key (0 = all)
+  versions_max_age_days: 0          # ... only versions newer than N days (0 = all)
+  split: none                       # none | prefix: one label per top-level folder (big buckets)
+  parallel: 1                       # labels of one source backed up at the same time
+  meta_workers: 16                  # parallel requests for tags, ACLs and versions
   format: snapshot                  # snapshot | tar.zst | tar.gz | zip
   compression_level: 6              # zstd 1-19, gzip/zip 1-9 (archives)
   zstd_long: true                   # --long=27: better ratio on big archives
@@ -133,10 +141,25 @@ sources:
     encrypt: age
     age_recipients: ["age1replacewithyourpublickey0000000000000000000000000000000"]
 
+  - name: documents                 # full history: versions, tags and ACLs
+    endpoint: minio_prod
+    bucket: documents
+    versions: true
+    versions_keep: 10
+    tags: true
+    acls: true
+
+  - name: datalake                  # very large bucket: one label per top-level folder,
+    endpoint: minio_prod            # 4 at a time, and this host takes 1 of 2 shares
+    bucket: datalake
+    split: prefix
+    parallel: 4
+    shard: "1/2"                    # the second backup host uses shard: "2/2"
+
   - name: minio_all                 # every bucket on the server; new buckets are picked up
     endpoint: minio_prod
     all_buckets: true
-    exclude_buckets: ["scratch-*", "media", "vault"]   # labels: minio_all_<bucket>
+    exclude_buckets: ["scratch-*", "media", "vault", "documents", "datalake"]   # labels: minio_all_<bucket>
 
 # --------------------------------------------------------------------------
 #  Targets — where restore / drill write

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0 — 2026-12-12
+
+- **Object tags** (`tags: true`) and **ACLs** (`acls: true`) are backed up — one request per new or
+  changed object, unchanged objects reuse the last backup's — and put back after a restore. ACLs
+  are restored only onto the server they came from; `restore --no-tags` skips both.
+- **Object history** (`versions: true`): older versions and delete markers of a versioned bucket
+  are kept in each snapshot under `versions/`, hardlinked between snapshots so each version is
+  stored once, verified like objects (size, SHA-256), and limited by `versions_keep` /
+  `versions_max_age_days`. `restore --versions` replays the history oldest first into a versioned
+  bucket, including deletions. Works with either engine.
+- **Very large buckets**: `split: prefix` backs up one label per top-level folder, `parallel: N` runs
+  N labels at once, `shard: "i/n"` lets several hosts share one bucket deterministically.
+  `restore --latest <source>` restores every folder back under its own prefix.
+- The built-in S3 client (SigV4) now signs any request, streams uploads and downloads, and honours
+  `no_check_certificate`.
+- Fix: parallel labels keep separate error files and aws-cli configs.
+
 ## 1.2.0 — 2026-12-12
 
 Enterprise hardening.
