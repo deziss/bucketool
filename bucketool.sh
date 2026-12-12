@@ -467,8 +467,8 @@ def secret_from_cmd(owner, key, cmd):
     except subprocess.TimeoutExpired:
         die('%s: %s: %s did not finish within 60 s' % (owner, key, argv[0]))
     if r.returncode != 0:
-        tail = r.stderr.decode('utf-8', 'replace').strip().splitlines()[-1:] or ['no error text']
-        die('%s: %s: %s exited %d (%s)' % (owner, key, argv[0], r.returncode, tail[0][:200]))
+        # its output is not shown: a secrets tool may print the secret on either stream
+        die('%s: %s: %s exited %d (run it by hand to see why)' % (owner, key, argv[0], r.returncode))
     out = r.stdout.decode('utf-8', 'replace').strip()
     if not out:
         die('%s: %s: %s printed nothing' % (owner, key, argv[0]))
@@ -702,7 +702,7 @@ def emit_section(cfg, name, pfx):
         node['require_versioning'] = as_bool(node['require_versioning'], 'offsite.require_versioning')
         for k in node:
             if k not in SECTION_DEFAULTS['offsite']:
-                die('offsite: unknown setting %r (typo?)' % k)
+                warn('offsite: unknown setting %r ignored (typo?)' % k)
     if name == 'catalog':
         node['enabled'] = as_bool(node['enabled'], 'catalog.enabled')
         node['prefix'] = str(node.get('prefix') or '').strip('/')
@@ -1993,19 +1993,28 @@ def cmd_listing_bytes(listing):
 
 # ---------- minimal S3 SigV4 client (bucket settings only) ----------
 def s3_get(ep, bucket, query):
-    """GET /<bucket>?<query> signed with SigV4. Returns (status, body text)."""
+    """GET /<bucket>?<query> signed with SigV4. Follows one region redirect. Returns (status, body)."""
+    region = ep['region'] or 'us-east-1'
+    st, body, hdrs = _s3_get_once(ep, bucket, query, region)
+    real = hdrs.get('x-amz-bucket-region', '')
+    if st in (301, 400) and real and real != region:
+        st, body, hdrs = _s3_get_once(ep, bucket, query, real)
+    return st, body
+
+
+def _s3_get_once(ep, bucket, query, region):
     import datetime
     import hmac
     import urllib.error
     import urllib.request
-    region = ep['region'] or 'us-east-1'
     if ep['endpoint']:
         u = urllib.parse.urlsplit(ep['endpoint'])
         scheme, host = u.scheme, u.netloc
         virtual = False
     else:
         scheme, host = 'https', 's3.%s.amazonaws.com' % region
-        virtual = ep['path_style'] in (None, '') or not as_bool(ep['path_style'], 'path_style')
+        # dotted bucket names do not match the wildcard certificate: path style for those
+        virtual = '.' not in bucket and (ep['path_style'] in (None, '') or not as_bool(ep['path_style'], 'path_style'))
     if virtual:
         host, path = '%s.%s' % (bucket, host), '/'
     else:
@@ -2030,9 +2039,9 @@ def s3_get(ep, bucket, query):
     req = urllib.request.Request('%s://%s%s?%s' % (scheme, host, path, query), headers=headers, method='GET')
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, r.read().decode('utf-8', 'replace')
+            return r.status, r.read().decode('utf-8', 'replace'), {k.lower(): v for k, v in r.headers.items()}
     except urllib.error.HTTPError as x:
-        return x.code, x.read().decode('utf-8', 'replace')
+        return x.code, x.read().decode('utf-8', 'replace'), {k.lower(): v for k, v in (x.headers or {}).items()}
 
 
 def _xml_text(body, tag):
@@ -2064,8 +2073,8 @@ def cmd_bucket_status(cfg, epname, bucket, pfx):
             else:
                 out['ERROR'] = (out['ERROR'] + '; ' if out['ERROR'] else '') + \
                     'object-lock: HTTP %d %s' % (st, _xml_text(body, 'Code'))
-        except OSError as x:
-            out['ERROR'] = 'cannot reach %s: %s' % (ep['endpoint'] or 'AWS', getattr(x, 'reason', x))
+        except Exception as x:  # noqa: BLE001 - any failure is reported, never a traceback
+            out['ERROR'] = 'cannot read bucket settings from %s: %s' % (ep['endpoint'] or 'AWS', getattr(x, 'reason', x))
     for k, v in out.items():
         emit(pfx + k, v)
 
@@ -2074,7 +2083,8 @@ def cmd_bucket_status(cfg, epname, bucket, pfx):
 def last_drill(bdir, label):
     rep_dir = os.path.join(bdir, 'reports')
     try:
-        names = sorted(n for n in os.listdir(rep_dir) if n.startswith('drill_%s_' % label))
+        pat = re.compile(r'^drill_%s_\d{8}T\d{6}Z\.txt$' % re.escape(label))
+        names = sorted(n for n in os.listdir(rep_dir) if pat.match(n))
     except OSError:
         return None
     if not names:
@@ -2128,11 +2138,24 @@ def cmd_status(bdir, host, version, fmt):
             l['newest_verify'] or '?', 'yes' if l['offsite'] else '-', ('%s %s' % (d['result'], d['at'])) if d else '-'))
 
 
+AUDIT_INTS = {'exit', 'duration_s', 'uid', 'objects', 'bytes', 'skipped', 'freed_bytes', 'rto_s', 'status'}
+AUDIT_BOOLS = {'dry_run'}
+
+
+def _audit_val(k, v):
+    """Audit fields are strings unless the key is known numeric/boolean: caller input is never parsed."""
+    if k in AUDIT_INTS and re.fullmatch(r'-?\d+', v):
+        return int(v)
+    if k in AUDIT_BOOLS:
+        return v == 'true'
+    return v
+
+
 def cmd_event(path, pairs):
     ev = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
     for p in pairs:
         k, _, v = p.partition('=')
-        ev[k] = _coerce(v)
+        ev[k] = _audit_val(k, v)
     with open(path, 'a', encoding='utf-8') as fh:
         fh.write(json.dumps(ev, ensure_ascii=False) + '\n')
 
@@ -2141,11 +2164,15 @@ def cmd_audit(path, events, pairs):
     rec = {}
     for p in pairs:
         k, _, v = p.partition('=')
-        rec[k] = _coerce(v)
+        rec[k] = _audit_val(k, v)
     rec['events'] = []
     if events and os.path.isfile(events):
         with open(events, encoding='utf-8') as fh:
-            rec['events'] = [json.loads(l) for l in fh if l.strip()]
+            for l in fh:
+                try:
+                    rec['events'].append(json.loads(l))
+                except ValueError:
+                    rec['events'].append({'unreadable_event': l.strip()[:500]})
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
     with os.fdopen(fd, 'a', encoding='utf-8') as fh:
@@ -2312,8 +2339,12 @@ CMD_ARGS=""
 write_audit() {
     local rc="$1"
     [[ -n ${CFG_AUDIT_LOG:-} && -n $CMD_NAME && -f $PY ]] || return 0
-    local who="${SUDO_USER:-${USER:-}}"
-    [[ -n $who ]] || who="$(id -un 2>/dev/null || echo "uid$(id -u)")"
+    # the person behind the run: audit login uid first (survives sudo/su), then sudo's record
+    local who="" luid=""
+    [[ -r /proc/self/loginuid ]] && luid="$(</proc/self/loginuid)"
+    if [[ $luid =~ ^[0-9]+$ && $luid != 4294967295 ]]; then who="$(id -nu "$luid" 2>/dev/null || echo "uid$luid")"
+    elif [[ $EUID -eq 0 && -n ${SUDO_USER:-} ]]; then who="$SUDO_USER"
+    else who="$(id -un 2>/dev/null || echo "uid$(id -u)")"; fi
     python3 "$PY" audit "$CFG_AUDIT_LOG" "${RUNDIR:+$RUNDIR/audit.events}" \
         "run_id=$RUN_ID" "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "host=$(hostname)" "user=$who" "uid=$(id -u)" \
         "command=$CMD_NAME" "args=$CMD_ARGS" "exit=$rc" "duration_s=$(( SECONDS - RUN_T0 ))" \
@@ -2357,6 +2388,7 @@ json_esc() {  # JSON string body (no quotes)
     local s="$1"
     s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
     s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+    s="${s//[[:cntrl:]]/ }"
     printf '%s' "$s"
 }
 _write_log() {  # _write_log <level> <message>
@@ -2427,11 +2459,26 @@ find_config() {
     die "no config found. Pass -c <file> or create ./bucketool.yml (see bucketool.example.yml)"
 }
 
+# `sudo bucketool ...` on a host whose timers run as the service account: files it creates
+# (.tmp, locks, reports, the log) must stay usable by that account, so become it.
+drop_privileges() {
+    [[ $EUID -eq 0 && -z ${BUCKETOOL_AS_OWNER:-} && -d $CFG_BACKUP_DIR ]] || return 0
+    local owner
+    owner="$(stat -c %U "$CFG_BACKUP_DIR" 2>/dev/null || true)"
+    [[ -n $owner && $owner != root && $owner != UNKNOWN ]] || return 0
+    have runuser || { warn "backup_dir belongs to $owner but runuser is missing — running as root"; return 0; }
+    export BUCKETOOL_AS_OWNER=1
+    rm -rf "$BOOT_DIR"
+    trap - EXIT
+    exec runuser -u "$owner" -- "$SCRIPT_PATH" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+}
+
 load_config() {
     have python3 || die "python3 is required"
     find_config
     CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
     cfg_eval defaults "$CONFIG" CFG_
+    drop_privileges
     cfg_eval section "$CONFIG" notify NOTIFY_
     cfg_eval section "$CONFIG" metrics METRICS_
     cfg_eval section "$CONFIG" offsite OFFSITE_
@@ -2535,10 +2582,15 @@ rclone_run() {
 
 rclone_err() { grep -v '^[[:space:]]*$' "$RUNDIR/rclone.err" 2>/dev/null | tail -3 | tr '\n' ' ' || true; }
 
-use_endpoint() {  # use_endpoint <endpoint-name> <REMOTE> <PFX>
-    local v r="RCLONE_CONFIG_${2^^}_"
+declare -A EP_CACHE=()
+use_endpoint() {  # use_endpoint <endpoint-name> <REMOTE> <PFX>   (resolved once per run, kept in memory)
+    local v r="RCLONE_CONFIG_${2^^}_" k="$1|$2|$3" out
     for v in $(compgen -e); do [[ $v == "$r"* ]] && unset "$v"; done
-    cfg_eval endpoint "$CONFIG" "$1" "$2" "$3"
+    if [[ -z ${EP_CACHE[$k]+x} ]]; then
+        out="$(cfgpy endpoint "$CONFIG" "$1" "$2" "$3")" || exit 1
+        EP_CACHE[$k]="$out"
+    fi
+    eval "${EP_CACHE[$k]}"
 }
 
 # ===========================================================================
@@ -2659,10 +2711,27 @@ write_meta_mapper() {
     META_MAPPER="$RUNDIR/meta-map.sh"
     cat >"$META_MAPPER" <<'MAPPER'
 #!/bin/sh
+# Download (s3 -> local): object metadata named like file attributes (s3fs/goofys keep
+#   uid, gid, mode ...) is renamed to bucketool-orig-*, so it is kept but never applied to
+#   the backup file; btime/tier are server facts, not metadata.
+# Upload (local -> s3): the backup file's own attributes are dropped and the renamed
+#   object metadata gets its original name back.
 exec awk 'BEGIN { RS = "\001" }
+function drop(k) {
+    gsub("," "[[:space:]]*\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"\\\\]*\"", "")
+    gsub("\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"\\\\]*\"[[:space:]]*,", "")
+    gsub("\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"\\\\]*\"", "")
+}
 {
-    gsub(/"(atime|btime|mode|uid|gid|rdev|tier)"[ \t]*:[ \t]*"[^"\\]*"[ \t\r\n]*,?/, "")
-    gsub(/,[ \t\r\n]*}/, "}")
+    if ($0 ~ /"SrcFsType"[[:space:]]*:[[:space:]]*"local"/) {
+        n = split("atime btime mode uid gid rdev tier", ks, " ")
+        for (i = 1; i <= n; i++) drop(ks[i])
+        gsub(/"bucketool-orig-/, "\"")
+    } else {
+        drop("btime"); drop("tier")
+        gsub(/"(atime|mode|uid|gid|rdev)"[[:space:]]*:/, "@@BKT@@&")
+        gsub(/@@BKT@@"/, "\"bucketool-orig-")
+    }
     printf "%s", $0
 }'
 MAPPER
@@ -3371,7 +3440,8 @@ offsite_base() { printf '%s%s' "${OFFSITE_PREFIX:+$OFFSITE_PREFIX/}" "$1"; }   #
 offsite_policy() {  # offsite_policy <label>  -> 0 ok, 1 not met
     [[ $OFFSITE_REQUIRE_OBJECT_LOCK == true || $OFFSITE_REQUIRE_VERSIONING == true ]] || return 0
     cfg_eval bucket-status "$CONFIG" "$OFFSITE_ENDPOINT" "$OFFSITE_BUCKET" BS_
-    if [[ -n $BS_ERROR && $BS_OBJECT_LOCK == unknown ]]; then
+    if [[ $OFFSITE_REQUIRE_OBJECT_LOCK == true && $BS_OBJECT_LOCK == unknown ]] \
+       || [[ $OFFSITE_REQUIRE_VERSIONING == true && $BS_VERSIONING == unknown ]]; then
         err "$1: cannot read the off-site bucket's protection settings ($BS_ERROR) — refusing to rely on it"; return 1
     fi
     if [[ $OFFSITE_REQUIRE_OBJECT_LOCK == true ]]; then
@@ -3405,7 +3475,7 @@ offsite_push() {  # offsite_push <label> <backup-dir> <previous-backup-dir>   (2
     if [[ $fmt == snapshot ]]; then
         local work="$RUNDIR/$label" cur
         cur="$(rpath OFF "$OFFSITE_BUCKET" "$base/current")"
-        meta_flags "$CFG_METADATA"
+        meta_flags "${X_METADATA:-$CFG_METADATA}"
         if [[ $(eng OFF) == aws ]]; then
             log "$label: off-site: syncing current/ (aws)"
             aws_s3 OFF sync "$b/data" "$(s3url "$OFFSITE_BUCKET" "$base/current")" --delete || return 1
@@ -3974,6 +4044,8 @@ cmd_test() {
 }
 
 cmd_discover() {
+    RC_RETRIES=1; RC_LL_RETRIES=2
+    local drc=0
     local url="" only="" sizes=false
     while (( $# )); do
         case "$1" in
@@ -3993,7 +4065,7 @@ cmd_discover() {
         if [[ $e == --url ]]; then cfg_eval url-endpoint "$CONFIG" "$url" SRC SEP_
         else cfg_eval endpoint "$CONFIG" "$e" SRC SEP_; fi
         printf '\n%s%s%s  (%s, %s)\n' "$C_B" "$SEP_URL" "$C_0" "${e/--url/url}" "$(eng SRC)"
-        s3_buckets SRC "$RUNDIR/d.json" || { err "cannot list buckets: $(rclone_err)"; continue; }
+        s3_buckets SRC "$RUNDIR/d.json" || { err "cannot list buckets: $(rclone_err)"; drc=1; continue; }
         printf '  %-40s %12s  %s\n' BUCKET "$($sizes && echo SIZE)" 'BACKED UP BY'
         local b who size
         while IFS=$'\t' read -r b who; do
@@ -4004,6 +4076,7 @@ cmd_discover() {
             printf '  %-40s %12s  %s\n' "$b" "$size" "${who:-${C_Y}-- NOT BACKED UP${C_0}}"
         done < <(cfgpy discover "$CONFIG" "$SEP_ID" "$RUNDIR/d.json")
     done
+    return $drc
 }
 
 cmd_status() {
@@ -4019,10 +4092,17 @@ catalog_push() {
     local cfile="$RUNDIR/catalog.json" key
     key="${CATALOG_PREFIX:+$CATALOG_PREFIX/}hosts/$(hostname).json"
     cfgpy status "$CFG_BACKUP_DIR" "$(hostname)" "$BUCKETOOL_VERSION" json >"$cfile" || return 0
-    use_endpoint "$CATALOG_ENDPOINT" CAT CEP_
-    if [[ $(eng CAT) == aws ]]; then aws_s3 CAT cp "$cfile" "s3://$CATALOG_BUCKET/$key" >/dev/null
-    else rclone_run copyto "$cfile" "CAT:$CATALOG_BUCKET/$key"; fi \
-        || { warn "catalog: cannot publish status to $CATALOG_BUCKET/$key: $(rclone_err)"; return 0; }
+    local crc=0
+    set +e
+    (
+        set -e
+        use_endpoint "$CATALOG_ENDPOINT" CAT CEP_
+        if [[ $(eng CAT) == aws ]]; then aws_s3 CAT cp "$cfile" "s3://$CATALOG_BUCKET/$key" >/dev/null
+        else rclone_run copyto "$cfile" "CAT:$CATALOG_BUCKET/$key"; fi
+    )
+    crc=$?
+    set -e
+    if (( crc != 0 )); then warn "catalog: cannot publish status to $CATALOG_BUCKET/$key: $(rclone_err)"; return 0; fi
     log "catalog: status published to $CATALOG_BUCKET/$key"
 }
 
@@ -4153,6 +4233,7 @@ EOF
 }
 
 main() {
+    ORIG_ARGS=("$@")
     local -a rest=()
     local cmd=""
     while (( $# )); do
@@ -4178,7 +4259,7 @@ main() {
     printf '%s\n' "$BUCKETOOL_PY" >"$PY"
     CMD_NAME="$cmd"
     # recorded in the audit log: never with credentials from a URL
-    CMD_ARGS="$(printf '%s ' ${rest[@]+"${rest[@]}"} | sed -E 's#(://)[^/@ ]*@#\1****@#g; s/ $//')"
+    CMD_ARGS="$(printf '%s ' ${rest[@]+"${rest[@]}"} | sed -E 's#(://)[^[:space:]]*@#\1****@#g; s/ $//')"
     case "$cmd" in _py|parse-url) CMD_NAME="" ;; esac
     case "$cmd" in
         parse-url) cmd_parse_url ${rest[@]+"${rest[@]}"}; exit $? ;;

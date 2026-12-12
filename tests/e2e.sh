@@ -250,6 +250,8 @@ ok = md.get("content-type")=="application/x-bucketool-test" and md.get("x-amz-me
 junk = [k for k in md if k in ("x-amz-meta-mode","x-amz-meta-uid","x-amz-meta-gid","x-amz-meta-atime")]
 sys.exit(0 if ok and not junk else 1)' "$st_meta" && ok "restore brings back Content-Type, Cache-Control, user metadata (no file attributes)" \
         || bad "restored metadata: $st_meta"
+    grep -q '104755' <<<"$(mc stat e2e/restore-a/meta/evil)" && ok "object metadata named like file attributes (s3fs uid/mode) is kept and restored" \
+        || bad "meta/evil lost its x-amz-meta-mode"
 fi
 expect 0 "restore --prefix photos --to-dir" -- s3 restore --latest media --prefix photos --to-dir "$W/out-photos"
 [[ -f $W/out-photos/photos/a.jpg && ! -e $W/out-photos/big.bin ]] && ok "selective restore to directory" || bad "selective restore"

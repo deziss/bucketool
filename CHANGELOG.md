@@ -9,6 +9,8 @@ Enterprise hardening.
   and inside tar archives (`metadata: true`, default; rclone engine). A metadata mapper keeps file
   attributes out of restored objects and stops object metadata from setting modes or owners on
   the backup host (an object with `x-amz-meta-mode: 104755` can no longer produce a setuid file).
+  Metadata that merely shares those names (s3fs/goofys `uid`, `gid`, `mode`) is kept under a
+  renamed key on disk and restored under its original name.
 - **Immutability is enforced, not assumed**: a built-in SigV4 client reads the off-site bucket's
   versioning and Object Lock default retention (any engine). `offsite.require_object_lock` /
   `require_versioning` fail the run when the protection is missing; `test` reports it.
@@ -26,6 +28,10 @@ Enterprise hardening.
 - **Fleet view**: `bucketool status [--json]` (newest good backup, age, verify, off-site, last drill
   per label) and `catalog:`, which publishes that JSON per host to one central bucket.
 - `self-update --main` requires `--unverified`: only checksummed releases install silently.
+- `sudo bucketool …` on a host whose timers run as the service account re-runs itself as that
+  account, so manual runs never leave root-owned files the timers cannot use.
+- `discover` fails fast and exits non-zero when a server cannot be listed; a failing `*_cmd`
+  never echoes the command's output; endpoint secrets are resolved once per run.
 - Fix: `grep -q` at the end of a pipeline under pipefail could report a false negative
   (self-update's script check).
 

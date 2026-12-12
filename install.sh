@@ -121,6 +121,9 @@ else
         chown root:"$RUN_GROUP" "$CONF" "$CONF/bucketool.yml" "$CONF/bucketool.env"
         chmod 0750 "$CONF"; chmod 0640 "$CONF/bucketool.yml" "$CONF/bucketool.env"
         install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0700 "$X_BACKUP_DIR"
+        for d in .tmp .locks .cache reports; do      # created by the account, never by a root run
+            [[ -d $X_BACKUP_DIR/$d ]] || install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0700 "$X_BACKUP_DIR/$d"
+        done
         if [[ -n $(find "$X_BACKUP_DIR" -mindepth 1 -maxdepth 2 ! -user "$RUN_USER" -print -quit 2>/dev/null) ]]; then
             if $DO_CHOWN; then
                 say "handing $X_BACKUP_DIR over to $RUN_USER (chown -R)"
@@ -132,6 +135,8 @@ else
         install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0750 /var/log/bucketool
         if [[ -n $X_LOG_FILE && $(dirname "$X_LOG_FILE") == /var/log ]]; then
             say "WARNING: log_file $X_LOG_FILE is not writable by $RUN_USER — use /var/log/bucketool/bucketool.log"
+        elif [[ -n $X_LOG_FILE && ! -d $(dirname "$X_LOG_FILE") ]]; then
+            install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0750 "$(dirname "$X_LOG_FILE")"
         fi
         if [[ -n $M_TEXTFILE_DIR ]]; then
             install -d -m 0755 "$M_TEXTFILE_DIR"
@@ -150,10 +155,19 @@ else
     fi
     # The audit log is append-only: the service can add to it, nobody can rewrite it without root.
     if [[ -n $X_AUDIT_LOG ]]; then
-        install -d -m 0750 -g "$RUN_GROUP" "$(dirname "$X_AUDIT_LOG")"
-        touch "$X_AUDIT_LOG"; chown root:"$RUN_GROUP" "$X_AUDIT_LOG"; chmod 0660 "$X_AUDIT_LOG"
-        if chattr +a "$X_AUDIT_LOG" 2>/dev/null; then say "audit log $X_AUDIT_LOG is append-only (chattr +a)"
-        else say "audit log $X_AUDIT_LOG: filesystem has no append-only flag; ship it to your log system"; fi
+        adir="$(dirname "$X_AUDIT_LOG")"
+        case "$adir" in
+            /|/etc|/var|/var/log|/tmp|/usr|/opt|/home|/root)
+                die "audit_log must live in a directory of its own (e.g. /var/log/bucketool-audit/), not $adir" ;;
+        esac
+        [[ -d $adir ]] || install -d -m 0750 -g "$RUN_GROUP" "$adir"
+        if [[ ! -e $X_AUDIT_LOG ]]; then
+            install -m 0660 -o root -g "$RUN_GROUP" /dev/null "$X_AUDIT_LOG"
+        fi
+        if lsattr -d "$X_AUDIT_LOG" 2>/dev/null | awk '{exit ($1 ~ /a/) ? 0 : 1}'; then
+            say "audit log $X_AUDIT_LOG is append-only"
+        elif chattr +a "$X_AUDIT_LOG" 2>/dev/null; then say "audit log $X_AUDIT_LOG is now append-only (chattr +a)"
+        else say "audit log $X_AUDIT_LOG: this filesystem has no append-only flag; ship it to your log system"; fi
     fi
     DROPIN_USER="$RUN_USER"
 fi
@@ -164,10 +178,11 @@ if $WITH_SYSTEMD; then
     done
     if [[ -n $DROPIN_USER ]]; then
         # account and writable paths follow the config, so the units never drift from it
-        rw="$X_BACKUP_DIR /var/log/bucketool"
-        [[ -n $X_LOG_FILE ]] && rw+=" $(dirname "$X_LOG_FILE")"
-        [[ -n $X_AUDIT_LOG ]] && rw+=" $(dirname "$X_AUDIT_LOG")"
-        [[ -n $M_TEXTFILE_DIR ]] && rw+=" $M_TEXTFILE_DIR"
+        # '-' = optional: a path that does not exist yet does not stop the unit
+        rw="$X_BACKUP_DIR -/var/log/bucketool"
+        [[ -n $X_LOG_FILE ]] && rw+=" -$(dirname "$X_LOG_FILE")"
+        [[ -n $X_AUDIT_LOG ]] && rw+=" -$(dirname "$X_AUDIT_LOG")"
+        [[ -n $M_TEXTFILE_DIR ]] && rw+=" -$M_TEXTFILE_DIR"
         for svc in bucketool-backup bucketool-verify; do
             install -d -m 0755 "/etc/systemd/system/$svc.service.d"
             printf '[Service]\nUser=%s\nGroup=%s\nReadWritePaths=\nReadWritePaths=%s\n' \
