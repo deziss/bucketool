@@ -19,6 +19,16 @@ Who this is for: whoever runs object-storage backups on a host with bucketool in
    `journalctl -u bucketool-backup -f`. First runs download everything; later runs only changes.
 8. `bucketool drill <source> -t scratch -y` — the first drill proves the restore path.
 
+## 1b. Production hardening
+
+- `sudo ./install.sh --with-rclone --systemd` (fresh installs run as the `bucketool` account).
+- Off-site bucket created **with Object Lock** and default retention ≥ your longest needed recovery
+  window; `offsite.require_object_lock: true`.
+- `audit_log` and `log_format: json` set; ship both to the central log system.
+- Keys come from the secrets manager via `*_cmd`; the env file holds no secrets.
+- `catalog:` set on every host, and a monitor alerts on any `hosts/*.json` whose
+  `last_good_age_s` exceeds 26 h or whose `drill.result` is not `PASS`.
+
 ## 2. Schedule
 
 | What | When | Check |

@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.0 — 2026-12-12
+
+Enterprise hardening.
+
+- **Object metadata is backed up and restored**: Content-Type, Cache-Control, Content-Disposition,
+  Content-Encoding and user metadata (`x-amz-meta-*`) travel as `user.*` xattrs on snapshot files
+  and inside tar archives (`metadata: true`, default; rclone engine). A metadata mapper keeps file
+  attributes out of restored objects and stops object metadata from setting modes or owners on
+  the backup host (an object with `x-amz-meta-mode: 104755` can no longer produce a setuid file).
+- **Immutability is enforced, not assumed**: a built-in SigV4 client reads the off-site bucket's
+  versioning and Object Lock default retention (any engine). `offsite.require_object_lock` /
+  `require_versioning` fail the run when the protection is missing; `test` reports it.
+- **Audit log**: `audit_log` gets one JSON record per run — run id, user (sudo-aware), host,
+  command, masked arguments, exit code, duration, and every backup/restore/prune/verify/drill.
+  install.sh makes it append-only where the filesystem allows.
+- **JSON logs**: `log_format: json` for central log pipelines.
+- **Secrets managers**: `access_key_cmd`, `secret_key_cmd`, `session_token_cmd` and
+  `notify.email.password_cmd` read a secret from Vault, AWS Secrets Manager, sops, pass, … The
+  output is never printed, even when the command fails.
+- **Unprivileged services**: install.sh creates a `bucketool` service account, gives it the config
+  read-only and the backup dir, and writes a unit drop-in with the account and the writable paths
+  taken from the config (`--user`, `--chown`, `--docker-group`). Existing root installs stay root
+  until moved.
+- **Fleet view**: `bucketool status [--json]` (newest good backup, age, verify, off-site, last drill
+  per label) and `catalog:`, which publishes that JSON per host to one central bucket.
+- `self-update --main` requires `--unverified`: only checksummed releases install silently.
+- Fix: `grep -q` at the end of a pipeline under pipefail could report a false negative
+  (self-update's script check).
+
 ## 1.1.0 — 2026-11-30
 
 - **Email alerts.** `notify.email` sends the run report over SMTP: one or many `to`/`cc`/`bcc`

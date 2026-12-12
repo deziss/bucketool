@@ -8,7 +8,10 @@ env_file: /etc/bucketool/bucketool.env
 
 defaults:
   backup_dir: /backup/s3            # where backups land (one directory per label)
-  log_file: /var/log/bucketool.log
+  log_file: /var/log/bucketool/bucketool.log
+  log_format: text                  # text | json (one JSON object per line, for Loki/ELK/Splunk)
+  audit_log: /var/log/bucketool-audit/audit.jsonl   # one JSON record per run: who, what, result ("" = off)
+  metadata: true                    # keep Content-Type, Cache-Control, user metadata (rclone engine)
   format: snapshot                  # snapshot | tar.zst | tar.gz | zip
   compression_level: 6              # zstd 1-19, gzip/zip 1-9 (archives)
   zstd_long: true                   # --long=27: better ratio on big archives
@@ -64,6 +67,14 @@ offsite:                            # copy every backup to a second S3 (3-2-1)
   bucket: s3-backups
   prefix: host01
   retention_days: 90                # archives and manifests; enable bucket versioning for snapshot history
+  require_object_lock: false        # true: refuse to copy unless the bucket has Object Lock default retention
+  require_versioning: false         # true: refuse to copy unless the bucket has versioning
+
+catalog:                            # every host publishes `bucketool status` to <bucket>/<prefix>/hosts/<host>.json
+  enabled: false
+  endpoint: offsite_s3
+  bucket: backup-catalog
+  prefix: bucketool-catalog
 
 drill:                              # weekly restore drill (systemd/bucketool-verify.timer)
   target: scratch
@@ -89,6 +100,10 @@ endpoints:
     endpoint: https://s3.backup.example.net
     access_key_env: OFFSITE_ACCESS_KEY
     secret_key_env: OFFSITE_SECRET_KEY
+    # secrets from a manager instead (output of the command = the secret, never logged):
+    # secret_key_cmd: "vault kv get -field=secret_key secret/backup/offsite"
+    # secret_key_cmd: "aws secretsmanager get-secret-value --secret-id offsite-s3 --query SecretString --output text"
+    # secret_key_file: ${CREDENTIALS_DIRECTORY}/offsite-secret   # systemd LoadCredential=
     options:                        # any rclone s3 option, passed through
       storage_class: STANDARD_IA
 

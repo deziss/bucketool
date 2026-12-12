@@ -74,6 +74,15 @@ mc cp -q -r "$W/seed/tree/" e2e/media/ >/dev/null
 put_raw media 'marker/' ''                                                 # folder marker
 put_raw media 'datadir/' 'data-under-folder-key'                           # cannot be a file
 echo other >"$W/seed/o.txt"; mc cp -q "$W/seed/o.txt" e2e/other/o.txt >/dev/null
+# object metadata that a restore must bring back
+curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" -X PUT --data-binary 'metadata doc' \
+     -H 'Content-Type: application/x-bucketool-test' -H 'Cache-Control: max-age=60' -H 'x-amz-meta-owner: alice' \
+     "http://127.0.0.1:$PORT/media/meta/doc"
+# metadata that must never become file attributes on the backup host
+curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" -X PUT --data-binary 'evil' \
+     -H 'x-amz-meta-mode: 104755' -H 'x-amz-meta-uid: 0' "http://127.0.0.1:$PORT/media/meta/evil"
+mc mb -q e2e/catalog-bkt >/dev/null
+mc mb -q --with-lock e2e/locked >/dev/null && mc retention set -q --default GOVERNANCE 1d e2e/locked >/dev/null
 ok "seeded media ($(mc ls -r e2e/media | wc -l) objects incl. edge cases)"
 
 AGE_OK=false
@@ -84,14 +93,16 @@ fi
 
 cat >"$W/bucketool.env" <<EOF
 E2E_AK=$AK
-E2E_SK=$SK
 EOF
+printf '%s\n' "$SK" >"$W/secret.txt"; chmod 600 "$W/secret.txt"
 cat >"$W/bucketool.yml" <<EOF
 env_file: $W/bucketool.env
 defaults:
   backup_dir: $W/backup
   engine: ${E2E_ENGINE:-rclone}
   log_file: $W/bucketool.log
+  log_format: json
+  audit_log: $W/audit.jsonl
   retention_days: 0
   verify: quick
   hash_workers: 2
@@ -100,6 +111,10 @@ defaults:
   ${AGE_OK:+age_identity_file: $W/age.key}
 metrics:
   textfile_dir: $W/metrics
+catalog:
+  enabled: true
+  endpoint: local
+  bucket: catalog-bkt
 offsite:
   enabled: true
   endpoint: local
@@ -107,8 +122,12 @@ offsite:
   prefix: host01
   retention_days: 30
 endpoints:
-  local:
-    url: "http://\${E2E_AK}:\${E2E_SK}@127.0.0.1:$PORT?provider=Minio&path_style=true"
+  local:                                    # fields, key from env, secret from a command
+    provider: Minio
+    endpoint: http://127.0.0.1:$PORT
+    path_style: true
+    access_key_env: E2E_AK
+    secret_key_cmd: "cat $W/secret.txt"
 sources:
   - name: media
     endpoint: local
@@ -168,6 +187,11 @@ expect 3 "backup media (warns about skipped key)" -- s3 backup media
 B1="$(ls -d "$W"/backup/media/2*Z | tail -1)"
 [[ -f $B1/data/big.bin && -f $B1/data/sp\ ace/unié.txt && -f $B1/data/empty ]] && ok "objects on disk" || bad "objects missing in $B1"
 grep -q 'datadir/' "$B1/skipped.jsonl" && ok "skipped.jsonl lists datadir/" || bad "skipped.jsonl"
+if [[ ${E2E_ENGINE:-rclone} == rclone ]]; then
+    python3 -c 'import os,sys; x=os.getxattr(sys.argv[1],"user.content-type"); sys.exit(0 if x==b"application/x-bucketool-test" else 1)' \
+        "$B1/data/meta/doc" && ok "object metadata kept as xattrs" || bad "no metadata xattrs on meta/doc"
+fi
+[[ ! -u $B1/data/meta/evil && $(stat -c %a "$B1/data/meta/evil") != 4755 ]] && ok "object 'mode' metadata never becomes a setuid file" || bad "meta/evil got mode $(stat -c %a "$B1/data/meta/evil")"
 python3 - "$B1" <<'PY' && ok "manifest records the folder marker" || bad "marker missing in manifest"
 import gzip,json,sys
 rows=[json.loads(l) for l in gzip.open(sys.argv[1]+'/manifest.jsonl.gz','rt')]
@@ -198,7 +222,7 @@ step "off-site + metrics"
 mc ls -r e2e/offsite/host01/media/current/ >"$W/off.txt"
 grep -q 'new/new.txt' "$W/off.txt" && ! grep -q 'dir/nested/file.bin' "$W/off.txt" \
     && ok "off-site current/ follows the delta (added + deleted)" || bad "off-site current: $(cat "$W/off.txt")"
-mc ls e2e/offsite/host01/media/manifests/ | grep -q "$(basename "$B2")" && ok "manifest copied off-site" || bad "off-site manifest"
+grep -q "$(basename "$B2")" <<<"$(mc ls e2e/offsite/host01/media/manifests/)" && ok "manifest copied off-site" || bad "off-site manifest"
 grep -q '"offsite": "20' "$B2/meta.json" && ok "meta records off-site copy" || bad "meta offsite field"
 grep -q 'bucketool_backup_bytes{label="media"}' "$W/metrics/bucketool.prom" && ok "metrics textfile written" || bad "metrics file"
 
@@ -218,7 +242,15 @@ step "restore snapshot"
 expect 1 "restore into a source bucket is refused" -- s3 restore --latest media -t intosource
 expect 0 "restore --latest media -t restore_a --verify full" -- s3 restore --latest media -t restore_a --verify full
 mc cat e2e/restore-a/big.bin | cmp -s - "$W/seed/tree/big.bin" && ok "big.bin restored byte-identical" || bad "big.bin differs"
-mc ls e2e/restore-a/ | grep -q 'marker/' && ok "folder marker recreated" || bad "folder marker missing"
+grep -q 'marker/' <<<"$(mc ls e2e/restore-a/)" && ok "folder marker recreated" || bad "folder marker missing"
+if [[ ${E2E_ENGINE:-rclone} == rclone ]]; then
+    st_meta="$(mc stat --json e2e/restore-a/meta/doc)"
+    python3 -c 'import json,sys; m=json.loads(sys.argv[1]); md={k.lower():v for k,v in (m.get("metadata") or {}).items()}
+ok = md.get("content-type")=="application/x-bucketool-test" and md.get("x-amz-meta-owner")=="alice" and md.get("cache-control")=="max-age=60"
+junk = [k for k in md if k in ("x-amz-meta-mode","x-amz-meta-uid","x-amz-meta-gid","x-amz-meta-atime")]
+sys.exit(0 if ok and not junk else 1)' "$st_meta" && ok "restore brings back Content-Type, Cache-Control, user metadata (no file attributes)" \
+        || bad "restored metadata: $st_meta"
+fi
 expect 0 "restore --prefix photos --to-dir" -- s3 restore --latest media --prefix photos --to-dir "$W/out-photos"
 [[ -f $W/out-photos/photos/a.jpg && ! -e $W/out-photos/big.bin ]] && ok "selective restore to directory" || bad "selective restore"
 expect 0 "restore --at the first backup" -- s3 restore --latest media --at "$(basename "$B1")" --to-dir "$W/out-at"
@@ -227,14 +259,17 @@ cmp -s "$W/out-at/plain.txt" "$W/seed/plain.before" && ok "--at picks the older 
 step "archives"
 expect 3 "backup media_tar (tar.zst)" -- s3 backup media_tar
 expect 0 "verify media_tar --full" -- s3 verify --latest media_tar --full
-mc ls -r e2e/offsite/host01/media_tar/ | grep -q 'media_tar.tar.zst' && ok "archive copied off-site" || bad "off-site archive"
+grep -q 'media_tar.tar.zst' <<<"$(mc ls -r e2e/offsite/host01/media_tar/)" && ok "archive copied off-site" || bad "off-site archive"
 expect 3 "backup media_zip (cache: drop)" -- s3 backup media_zip
 [[ ! -d $W/backup/.cache/media_zip ]] && ok "cache dropped" || bad "cache kept"
 expect 0 "verify media_zip --full" -- s3 verify --latest media_zip --full
 expect 3 "backup media_gz (exclude *.bin)" -- s3 backup media_gz
 G="$(ls -d "$W"/backup/media_gz/2*Z | tail -1)"
-tar -tzf "$G"/media_gz.tar.gz | grep -q 'big.bin' && bad "exclude ignored" || ok "exclude filter honoured"
+grep -q 'big.bin' <<<"$(tar -tzf "$G"/media_gz.tar.gz)" && bad "exclude ignored" || ok "exclude filter honoured"
 expect 0 "restore tar.zst -> restore_b (--create)" -- s3 restore --latest media_tar -t restore_b --verify full
+if [[ ${E2E_ENGINE:-rclone} == rclone ]]; then
+    grep -qi 'application/x-bucketool-test' <<<"$(mc stat e2e/restore-b/meta/doc)" && ok "tar.zst round trip keeps Content-Type" || bad "tar.zst lost metadata"
+fi
 expect 0 "restore zip --include '*.txt' --to-dir" -- s3 restore --latest media_zip --include '*.txt' --to-dir "$W/out-zip"
 [[ -f $W/out-zip/plain.txt && ! -e $W/out-zip/big.bin ]] && ok "zip selective restore" || bad "zip selective restore"
 T="$(ls "$W"/backup/media_tar/2*Z/*.tar.zst | tail -1)"
@@ -299,6 +334,39 @@ left="$(ls "$L" | tr '\n' ' ')"
 mkdir -p "$L/20260303T020000Z"; echo '{"verify":"quick-ok","format":"snapshot"}' >"$L/20260303T020000Z/meta.json"
 expect 0 "prune again after a newer good backup" -- env BUCKETOOL_NOW="$(date -d 2026-03-10 +%s)" "$BUCKETOOL" -c "$W/bucketool.yml" prune
 [[ ! -e $L/20260302T020000Z ]] && ok "failed backup dropped once a newer good one exists" || bad "failed backup kept"
+
+step "immutability (Object Lock)"
+python3 - "$W/bucketool.yml" <<'PY'
+import sys
+p=sys.argv[1]; s=open(p).read()
+s=s.replace("  bucket: offsite\n  prefix: host01\n","  bucket: locked\n  prefix: host01\n  require_object_lock: true\n",1)
+open(p,'w').write(s)
+PY
+expect 3 "backup with off-site Object Lock required and present" -- s3 backup media
+sed -i 's/  bucket: locked$/  bucket: offsite/' "$W/bucketool.yml"
+expect 1 "backup refuses an off-site bucket without Object Lock" -- s3 backup media
+grep -q 'no Object Lock default retention' "$W/last.out" && ok "reason is reported" || bad "no Object Lock message"
+python3 - "$W/bucketool.yml" <<'PY'
+import sys
+p=sys.argv[1]; s=open(p).read().replace("  require_object_lock: true\n","",1); open(p,'w').write(s)
+PY
+
+step "audit, JSON logs, status, catalog"
+python3 - "$W/audit.jsonl" <<'PY' && ok "audit log: one JSON record per run with user, exit and events" || bad "audit log content"
+import json,sys
+recs=[json.loads(l) for l in open(sys.argv[1])]
+cmds={r["command"] for r in recs}
+ev=[e for r in recs for e in r["events"]]
+need={"backup","restore","drill","prune","verify"}
+ok = need <= {e["type"] for e in ev} and {"backup","restore","test"} <= cmds and all("user" in r and "exit" in r for r in recs)
+if not ok: print(sorted(cmds), sorted({e["type"] for e in ev}))
+sys.exit(0 if ok else 1)
+PY
+python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1])]' "$W/bucketool.log" && ok "log_format json: every log line is JSON" || bad "log file is not JSON lines"
+expect 0 "status --json" -- s3 status --json
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); l={x["label"]:x for x in d["labels"]}; sys.exit(0 if l["media"]["last_good"] and l["media"]["drill"]["result"]=="PASS" else 1)' "$W/last.out" \
+    && ok "status reports last good backup and drill result" || bad "status json: $(head -c 300 "$W/last.out")"
+grep -q "hosts/$(hostname).json" <<<"$(mc ls -r e2e/catalog-bkt)" && ok "catalog: host status published centrally" || bad "catalog object missing"
 
 step "list + metrics"
 expect 0 "list" -- s3 list

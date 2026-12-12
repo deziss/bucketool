@@ -6,7 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=root
+# User, Group and ReadWritePaths come from install.sh (service.d/10-install.conf):
+# an unprivileged "bucketool" account by default, writable paths taken from the config.
+LogsDirectory=bucketool
 # Credentials stay out of the unit: bucketool reads them from the config / env_file.
 # Alerts (email/webhook) fire only from scheduled runs; this unit says so outright.
 Environment=BUCKETOOL_SCHEDULED=1

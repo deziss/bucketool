@@ -3,6 +3,7 @@
 
     python3 tests/test_py.py
 """
+import contextlib
 import gzip
 import importlib.util
 import io
@@ -478,6 +479,48 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(markers, ['dir/'])
         with gzip.open(p, 'rt') as fh:
             self.assertEqual(json.loads(fh.readline())['k'], 'a\tb')   # sorted, tab survives
+
+
+class EnterpriseTests(unittest.TestCase):
+    def test_secret_from_command(self):
+        self.assertEqual(H.secret_from_cmd('endpoint x', 'secret_key_cmd', 'printf "s3cret\\n"'), 's3cret')
+
+    def test_secret_command_failure_never_prints_output(self):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+            H.secret_from_cmd('endpoint x', 'secret_key_cmd', 'sh -c "echo TOPSECRET; exit 3"')
+        self.assertIn('exited 3', err.getvalue())
+        self.assertNotIn('TOPSECRET', err.getvalue())
+
+    def test_secret_cmd_takes_precedence(self):
+        e = {'name': 'x', 'secret_key': 'plain', 'secret_key_cmd': 'echo fromcmd'}
+        self.assertEqual(H._secret(e, ('secret_key',), 'secret_key_env', 'secret_key_file'), 'fromcmd')
+
+    def test_xml_settings(self):
+        body = ('<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>'
+                '<Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>')
+        self.assertEqual(H._xml_text(body, 'Mode'), 'COMPLIANCE')
+        self.assertEqual(H._xml_text(body, 'Days'), '30')
+        self.assertEqual(H._xml_text('<VersioningConfiguration/>', 'Status'), '')
+
+    def test_status_and_audit(self):
+        d = tempfile.mkdtemp()
+        b = os.path.join(d, 'media', '20261201T010000Z')
+        os.makedirs(b)
+        json.dump({'verify': 'quick-ok', 'objects': 3, 'bytes': 10, 'format': 'snapshot',
+                   'finished_epoch': int(__import__('time').time()) - 3600}, open(os.path.join(b, 'meta.json'), 'w'))
+        os.makedirs(os.path.join(d, 'reports'))
+        open(os.path.join(d, 'reports', 'drill_media_20261202T050000Z.txt'), 'w').write('result:  PASS\n')
+        st = H.build_status(d, 'host1', '9.9')
+        lab = st['labels'][0]
+        self.assertEqual((lab['label'], lab['last_good'], lab['drill']['result']), ('media', '20261201T010000Z', 'PASS'))
+        self.assertTrue(3500 < lab['last_good_age_s'] < 3700)
+        ev = os.path.join(d, 'ev.jsonl')
+        H.cmd_event(ev, ['type=backup', 'objects=3'])
+        log = os.path.join(d, 'audit', 'a.jsonl')
+        H.cmd_audit(log, ev, ['command=backup', 'exit=0', 'user=ops'])
+        rec = json.loads(open(log).read())
+        self.assertEqual((rec['command'], rec['exit'], rec['events'][0]['objects']), ('backup', 0, 3))
 
 
 if __name__ == '__main__':

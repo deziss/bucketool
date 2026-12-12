@@ -8,6 +8,10 @@
 #   sudo ./install.sh                  # install or update
 #   sudo ./install.sh --systemd        # ...and enable the nightly backup + weekly verify timers
 #   sudo ./install.sh --with-rclone    # ...and put a checksum-verified rclone in $PREFIX/bin
+#   sudo ./install.sh --user NAME      # service account the timers run as (default: bucketool;
+#                                      #   an existing install keeps running as root unless asked)
+#   sudo ./install.sh --chown          # ...and hand an existing backup_dir over to that account
+#   sudo ./install.sh --docker-group   # ...and let it use docker (root-equivalent; prefer --with-rclone)
 #   PREFIX=/opt/bucketool BIN=/usr/local/bin/bucketool CONF=/etc/bucketool ./install.sh
 #
 set -Eeuo pipefail
@@ -19,13 +23,21 @@ RCLONE_VERSION="${RCLONE_VERSION:-1.75.2}"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WITH_SYSTEMD=false
 WITH_RCLONE=false
-for a in "$@"; do
-    case "$a" in
+RUN_USER=""
+DO_CHOWN=false
+DOCKER_GROUP=false
+while (( $# )); do
+    case "$1" in
         --systemd) WITH_SYSTEMD=true ;;
         --with-rclone) WITH_RCLONE=true ;;
-        -h|--help) sed -n '3,12p' "$0"; exit 0 ;;
-        *) echo "unknown option: $a" >&2; exit 2 ;;
+        --user) RUN_USER="${2:?--user needs a name}"; shift ;;
+        --user=*) RUN_USER="${1#--user=}" ;;
+        --chown) DO_CHOWN=true ;;
+        --docker-group) DOCKER_GROUP=true ;;
+        -h|--help) sed -n '3,16p' "$0"; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
+    shift
 done
 
 say() { printf '\033[36m==>\033[0m %s\n' "$*"; }
@@ -72,14 +84,100 @@ if $WITH_RCLONE; then
     say "rclone $("$PREFIX/bin/rclone" version | head -1) installed in $PREFIX/bin (checksum verified)"
 fi
 
+# ---------------------------------------------------------------------------
+#  Service account. Fresh installs run as an unprivileged `bucketool` user; an
+#  existing root install keeps root until --user says otherwise (its backups are
+#  root-owned and would become unwritable).
+# ---------------------------------------------------------------------------
+DROPIN_USER=""
+if [[ $EUID -ne 0 ]]; then
+    say "not root: skipping the service account and permissions (re-run with sudo for a system install)"
+else
+    if [[ -z $RUN_USER ]]; then
+        if [[ -n $OLD ]] && ! id bucketool >/dev/null 2>&1 \
+           && ! grep -qs '^User=' /etc/systemd/system/bucketool-backup.service.d/10-install.conf; then
+            RUN_USER=root
+            say "existing install: services keep running as root (move to an unprivileged account with: --user bucketool --chown)"
+        elif grep -qs '^User=' /etc/systemd/system/bucketool-backup.service.d/10-install.conf; then
+            RUN_USER="$(sed -n 's/^User=//p' /etc/systemd/system/bucketool-backup.service.d/10-install.conf | head -1)"
+        else
+            RUN_USER=bucketool
+        fi
+    fi
+    # where the config says it writes
+    CFG_VARS="$("$PREFIX/bucketool.sh" _py defaults "$CONF/bucketool.yml" X_ 2>/dev/null \
+                | grep -E "^X_(BACKUP_DIR|LOG_FILE|AUDIT_LOG)=" || true)"
+    MET_VARS="$("$PREFIX/bucketool.sh" _py section "$CONF/bucketool.yml" metrics M_ 2>/dev/null | grep -E '^M_TEXTFILE_DIR=' || true)"
+    X_BACKUP_DIR=/backup/s3; X_LOG_FILE=""; X_AUDIT_LOG=""; M_TEXTFILE_DIR=""
+    eval "$CFG_VARS"; eval "$MET_VARS"
+    if [[ $RUN_USER != root ]]; then
+        if ! id "$RUN_USER" >/dev/null 2>&1; then
+            useradd --system --user-group --home-dir /var/lib/bucketool --create-home \
+                    --shell /usr/sbin/nologin --comment "bucketool backups" "$RUN_USER"
+            say "created service account $RUN_USER"
+        fi
+        RUN_GROUP="$(id -gn "$RUN_USER")"
+        # config readable by the service account, writable only by root
+        chown root:"$RUN_GROUP" "$CONF" "$CONF/bucketool.yml" "$CONF/bucketool.env"
+        chmod 0750 "$CONF"; chmod 0640 "$CONF/bucketool.yml" "$CONF/bucketool.env"
+        install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0700 "$X_BACKUP_DIR"
+        if [[ -n $(find "$X_BACKUP_DIR" -mindepth 1 -maxdepth 2 ! -user "$RUN_USER" -print -quit 2>/dev/null) ]]; then
+            if $DO_CHOWN; then
+                say "handing $X_BACKUP_DIR over to $RUN_USER (chown -R)"
+                chown -R "$RUN_USER:$RUN_GROUP" "$X_BACKUP_DIR"
+            else
+                say "WARNING: $X_BACKUP_DIR holds files not owned by $RUN_USER — run: sudo chown -R $RUN_USER:$RUN_GROUP $X_BACKUP_DIR (or re-run with --chown)"
+            fi
+        fi
+        install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0750 /var/log/bucketool
+        if [[ -n $X_LOG_FILE && $(dirname "$X_LOG_FILE") == /var/log ]]; then
+            say "WARNING: log_file $X_LOG_FILE is not writable by $RUN_USER — use /var/log/bucketool/bucketool.log"
+        fi
+        if [[ -n $M_TEXTFILE_DIR ]]; then
+            install -d -m 0755 "$M_TEXTFILE_DIR"
+            setfacl -m "u:$RUN_USER:rwx" "$M_TEXTFILE_DIR" 2>/dev/null \
+                || say "give $RUN_USER write access to $M_TEXTFILE_DIR (metrics)"
+        fi
+        if ! [[ -x $PREFIX/bin/rclone ]] && ! command -v rclone >/dev/null && ! command -v aws >/dev/null; then
+            if $DOCKER_GROUP; then
+                usermod -aG docker "$RUN_USER" && say "added $RUN_USER to the docker group (root-equivalent access to this host)"
+            else
+                say "WARNING: $RUN_USER has no native rclone/aws-cli and no docker access — re-run with --with-rclone (recommended) or --docker-group"
+            fi
+        fi
+    else
+        RUN_GROUP=root
+    fi
+    # The audit log is append-only: the service can add to it, nobody can rewrite it without root.
+    if [[ -n $X_AUDIT_LOG ]]; then
+        install -d -m 0750 -g "$RUN_GROUP" "$(dirname "$X_AUDIT_LOG")"
+        touch "$X_AUDIT_LOG"; chown root:"$RUN_GROUP" "$X_AUDIT_LOG"; chmod 0660 "$X_AUDIT_LOG"
+        if chattr +a "$X_AUDIT_LOG" 2>/dev/null; then say "audit log $X_AUDIT_LOG is append-only (chattr +a)"
+        else say "audit log $X_AUDIT_LOG: filesystem has no append-only flag; ship it to your log system"; fi
+    fi
+    DROPIN_USER="$RUN_USER"
+fi
+
 if $WITH_SYSTEMD; then
     for u in bucketool-backup.service bucketool-backup.timer bucketool-verify.service bucketool-verify.timer; do
         install -m 0644 "$SRC/systemd/$u" "/etc/systemd/system/$u"
     done
+    if [[ -n $DROPIN_USER ]]; then
+        # account and writable paths follow the config, so the units never drift from it
+        rw="$X_BACKUP_DIR /var/log/bucketool"
+        [[ -n $X_LOG_FILE ]] && rw+=" $(dirname "$X_LOG_FILE")"
+        [[ -n $X_AUDIT_LOG ]] && rw+=" $(dirname "$X_AUDIT_LOG")"
+        [[ -n $M_TEXTFILE_DIR ]] && rw+=" $M_TEXTFILE_DIR"
+        for svc in bucketool-backup bucketool-verify; do
+            install -d -m 0755 "/etc/systemd/system/$svc.service.d"
+            printf '[Service]\nUser=%s\nGroup=%s\nReadWritePaths=\nReadWritePaths=%s\n' \
+                "$DROPIN_USER" "$RUN_GROUP" "$rw" >"/etc/systemd/system/$svc.service.d/10-install.conf"
+        done
+        say "services run as $DROPIN_USER, may write: $rw"
+    fi
     systemctl daemon-reload
     systemctl enable --now bucketool-backup.timer bucketool-verify.timer
     say "timers enabled — check: systemctl list-timers 'bucketool-*'"
-    say "ReadWritePaths in the units must match defaults.backup_dir in your config"
 fi
 
 if [[ -n $OLD && $OLD != "$NEW" ]]; then say "updated bucketool v$OLD -> v$NEW"

@@ -2,7 +2,10 @@
   "env_file": "/etc/bucketool/bucketool.env",
   "defaults": {
     "backup_dir": "/backup/s3",
-    "log_file": "/var/log/bucketool.log",
+    "log_file": "/var/log/bucketool/bucketool.log",
+    "log_format": "text",
+    "audit_log": "/var/log/bucketool-audit/audit.jsonl",
+    "metadata": true,
     "format": "snapshot",
     "compression_level": 6,
     "zstd_long": true,
@@ -53,7 +56,15 @@
     "endpoint": "offsite_s3",
     "bucket": "s3-backups",
     "prefix": "host01",
-    "retention_days": 90
+    "retention_days": 90,
+    "require_object_lock": false,
+    "require_versioning": false
+  },
+  "catalog": {
+    "enabled": false,
+    "endpoint": "offsite_s3",
+    "bucket": "backup-catalog",
+    "prefix": "bucketool-catalog"
   },
   "drill": {
     "target": "scratch",

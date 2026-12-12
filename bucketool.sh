@@ -26,7 +26,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly BUCKETOOL_VERSION="1.1.0"
+readonly BUCKETOOL_VERSION="1.2.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME SCRIPT_DIR
@@ -292,6 +292,9 @@ DEFAULTS = {
     'timeout': 14400,
     'lock_wait': 3600,
     'part_max_age_days': 7,
+    'metadata': True,
+    'log_format': 'text',
+    'audit_log': '',
     'max_delete_percent': 50,
     'rclone': 'auto',
     'rclone_image': 'rclone/rclone:1.75.2@sha256:2687085f718d3c628f7fdfb77c52a1d344332aed543110bb88088f2c70d43eb5',
@@ -310,13 +313,14 @@ CHOICES = {
     'encrypt': ('none', 'age'),
     'rclone': ('auto', 'native', 'docker'),
     'engine': ('rclone', 'aws'),
+    'log_format': ('text', 'json'),
 }
 INTS = ('compression_level', 'hash_workers', 'retention_days', 'retention_min_keep', 'keep_daily',
         'keep_weekly', 'keep_monthly', 'keep_yearly', 'transfers', 'checkers', 'timeout',
         'lock_wait', 'part_max_age_days', 'max_delete_percent')
-BOOLS = ('zstd_long',)
+BOOLS = ('zstd_long', 'metadata')
 LISTS = ('age_recipients', 'rclone_flags')
-OVERRIDABLE = ('format', 'compression_level', 'zstd_long', 'cache', 'verify', 'retention_days',
+OVERRIDABLE = ('format', 'compression_level', 'zstd_long', 'metadata', 'cache', 'verify', 'retention_days',
                'retention_min_keep', 'keep_daily', 'keep_weekly', 'keep_monthly', 'keep_yearly',
                'transfers', 'checkers', 'bwlimit', 'max_size', 'encrypt', 'age_recipients',
                'age_recipients_file', 'hash_workers')
@@ -445,8 +449,37 @@ def parse_s3_url(url):
     return out
 
 
+def secret_from_cmd(owner, key, cmd):
+    """Run a configured command and return its stdout as the secret (never printed)."""
+    import shlex
+    import subprocess
+    try:
+        argv = shlex.split(str(cmd))
+    except ValueError as x:
+        die('%s: %s cannot be parsed: %s' % (owner, key, x))
+    if not argv:
+        die('%s: %s is empty' % (owner, key))
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=60, check=False)
+    except FileNotFoundError:
+        die('%s: %s: command not found: %s' % (owner, key, argv[0]))
+    except subprocess.TimeoutExpired:
+        die('%s: %s: %s did not finish within 60 s' % (owner, key, argv[0]))
+    if r.returncode != 0:
+        tail = r.stderr.decode('utf-8', 'replace').strip().splitlines()[-1:] or ['no error text']
+        die('%s: %s: %s exited %d (%s)' % (owner, key, argv[0], r.returncode, tail[0][:200]))
+    out = r.stdout.decode('utf-8', 'replace').strip()
+    if not out:
+        die('%s: %s: %s printed nothing' % (owner, key, argv[0]))
+    return out
+
+
 def _secret(e, keys, envkey, filekey, quiet=False):
     v = None
+    cmdkey = envkey[:-4] + '_cmd'
+    if e.get(cmdkey):
+        return secret_from_cmd('endpoint %s' % e['name'], cmdkey, e[cmdkey])
     for a in keys:
         if e.get(a) not in (None, ''):
             v = str(e[a]); break
@@ -558,7 +591,8 @@ def emit_endpoint(ep, remote, pfx):
 SOURCE_KEYS = {'name', 'endpoint', 'bucket', 'prefix', 'all_buckets', 'enabled', 'include', 'exclude',
                'include_buckets', 'exclude_buckets'} | set(OVERRIDABLE)
 TARGET_KEYS = {'name', 'endpoint', 'bucket', 'prefix', 'create', 'scratch', 'verify'}
-ENDPOINT_KEYS = {'name', 'url', 'engine', 'provider', 'endpoint', 'endpoint_url', 'region', 'access_key', 'access_key_id',
+ENDPOINT_KEYS = {'access_key_cmd', 'secret_key_cmd', 'session_token_cmd',
+                 'name', 'url', 'engine', 'provider', 'endpoint', 'endpoint_url', 'region', 'access_key', 'access_key_id',
                  'access_key_env', 'access_key_file', 'secret_key', 'secret_access_key', 'secret_key_env',
                  'secret_key_file', 'session_token', 'session_token_env', 'session_token_file', 'env_auth',
                  'path_style', 'options'}
@@ -643,7 +677,9 @@ SECTION_DEFAULTS = {
     'notify': {'webhook': '', 'on_success': False, 'healthcheck_url': '',
                'status': [], 'only_scheduled': True, 'email': {}},
     'metrics': {'textfile_dir': ''},
-    'offsite': {'enabled': False, 'endpoint': '', 'bucket': '', 'prefix': '', 'retention_days': 90},
+    'offsite': {'enabled': False, 'endpoint': '', 'bucket': '', 'prefix': '', 'retention_days': 90,
+                'require_object_lock': False, 'require_versioning': False},
+    'catalog': {'enabled': False, 'endpoint': '', 'bucket': '', 'prefix': 'bucketool-catalog'},
     'drill': {'target': '', 'sources': []},
 }
 
@@ -661,6 +697,19 @@ def emit_section(cfg, name, pfx):
             if not node['endpoint'] or not node['bucket']:
                 die('offsite: endpoint and bucket are required when enabled')
             find(cfg, 'endpoints', str(node['endpoint']))
+    if name == 'offsite':
+        node['require_object_lock'] = as_bool(node['require_object_lock'], 'offsite.require_object_lock')
+        node['require_versioning'] = as_bool(node['require_versioning'], 'offsite.require_versioning')
+        for k in node:
+            if k not in SECTION_DEFAULTS['offsite']:
+                die('offsite: unknown setting %r (typo?)' % k)
+    if name == 'catalog':
+        node['enabled'] = as_bool(node['enabled'], 'catalog.enabled')
+        node['prefix'] = str(node.get('prefix') or '').strip('/')
+        if node['enabled']:
+            if not node['endpoint'] or not node['bucket']:
+                die('catalog: endpoint and bucket are required when enabled')
+            find(cfg, 'endpoints', str(node['endpoint']))
     if name == 'notify':
         alert_policy(cfg, node)
     if name == 'drill':
@@ -676,11 +725,11 @@ ALIAS = {'ok': 'ok', 'success': 'ok', 'ok*': 'ok',
          'warning': 'warning', 'warnings': 'warning', 'warn': 'warning'}
 EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 EMAIL_KEYS = {'enabled', 'to', 'cc', 'bcc', 'from', 'from_name', 'subject_prefix', 'smtplib',
-              'username', 'password', 'password_env', 'password_file', 'starttls', 'timeout',
+              'username', 'password', 'password_env', 'password_file', 'password_cmd', 'starttls', 'timeout',
               'only_scheduled'}
 EMAIL_DEFAULTS = {'enabled': False, 'to': [], 'cc': [], 'bcc': [], 'from': '', 'from_name': '',
                   'subject_prefix': '', 'smtplib': '', 'username': '', 'password': '',
-                  'password_env': '', 'password_file': '', 'starttls': True, 'timeout': 20,
+                  'password_env': '', 'password_file': '', 'password_cmd': '', 'starttls': True, 'timeout': 20,
                   'only_scheduled': None}
 
 
@@ -768,6 +817,7 @@ def email_map(node):
     m['password'] = str(m['password'] or '')
     m['password_env'] = str(m['password_env'] or '').strip()
     m['password_file'] = str(m['password_file'] or '').strip()
+    m['password_cmd'] = str(m.get('password_cmd') or '').strip()
     if m['enabled']:
         if not to:
             die('notify.email: enabled but no recipient — set to: to one address or a list')
@@ -789,6 +839,7 @@ def email_map(node):
     if m['enabled'] and m['password_env'] and m['password_env'] not in os.environ:
         warn('notify.email: environment variable %s is not set (is env_file loaded?)' % m['password_env'])
     if m['enabled'] and not m['password'] and not m['password_env'] and not m['password_file'] \
+            and not m['password_cmd'] \
             and m['username']:
         warn('notify.email: username is set but no password (password_env / password_file) — sending unauthenticated')
     if m['enabled'] and not m['smtplib']:
@@ -860,7 +911,9 @@ def send_mail(cfg, payload_file):
     host = host[1:-1] if host.startswith('[') and host.endswith(']') else host
 
     password = ''
-    if m['password_env']:
+    if m['password_cmd']:
+        password = secret_from_cmd('notify.email', 'password_cmd', m['password_cmd'])
+    elif m['password_env']:
         password = os.environ.get(m['password_env'], '')
     elif m['password_file']:
         path = os.path.expanduser(m['password_file'])
@@ -1610,6 +1663,22 @@ def _safe_dest(dest, name):
     return p
 
 
+XATTR_WARNED = []
+
+
+def _set_xattrs(path, pax):
+    """Object metadata travels as user.* xattrs (GNU tar writes them as SCHILY.xattr.*)."""
+    for k, v in (pax or {}).items():
+        if not k.startswith('SCHILY.xattr.user.'):
+            continue
+        try:
+            os.setxattr(path, k[len('SCHILY.xattr.'):], v.encode('utf-8', 'surrogateescape'))
+        except OSError:
+            if not XATTR_WARNED:
+                XATTR_WARNED.append(1)
+                warn('this filesystem does not take user xattrs: object metadata is not restored')
+
+
 def cmd_tar_extract(dest, sel):
     want = set(read_lines(sel)) if sel else None
     os.makedirs(dest, exist_ok=True)
@@ -1626,6 +1695,7 @@ def cmd_tar_extract(dest, sel):
                     if not b:
                         break
                     out.write(b)
+            _set_xattrs(p, ti.pax_headers)
             os.utime(p, (ti.mtime, ti.mtime))
             n += 1
     emit('X_COUNT', n)
@@ -1921,6 +1991,169 @@ def cmd_listing_bytes(listing):
     print(sum(int(it.get('Size') or 0) for it in load_listing(listing) if not it.get('IsDir')))
 
 
+# ---------- minimal S3 SigV4 client (bucket settings only) ----------
+def s3_get(ep, bucket, query):
+    """GET /<bucket>?<query> signed with SigV4. Returns (status, body text)."""
+    import datetime
+    import hmac
+    import urllib.error
+    import urllib.request
+    region = ep['region'] or 'us-east-1'
+    if ep['endpoint']:
+        u = urllib.parse.urlsplit(ep['endpoint'])
+        scheme, host = u.scheme, u.netloc
+        virtual = False
+    else:
+        scheme, host = 'https', 's3.%s.amazonaws.com' % region
+        virtual = ep['path_style'] in (None, '') or not as_bool(ep['path_style'], 'path_style')
+    if virtual:
+        host, path = '%s.%s' % (bucket, host), '/'
+    else:
+        path = '/%s' % urllib.parse.quote(bucket)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amzdate, day = now.strftime('%Y%m%dT%H%M%SZ'), now.strftime('%Y%m%d')
+    payload = hashlib.sha256(b'').hexdigest()
+    headers = {'host': host, 'x-amz-content-sha256': payload, 'x-amz-date': amzdate}
+    if ep['session_token']:
+        headers['x-amz-security-token'] = ep['session_token']
+    signed = ';'.join(sorted(headers))
+    canon = '\n'.join(['GET', path, query + '=' if '=' not in query else query,
+                       ''.join('%s:%s\n' % (k, headers[k]) for k in sorted(headers)), signed, payload])
+    scope = '%s/%s/s3/aws4_request' % (day, region)
+    tosign = '\n'.join(['AWS4-HMAC-SHA256', amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    key = ('AWS4' + ep['secret_key']).encode()
+    for part in (day, region, 's3', 'aws4_request'):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(key, tosign.encode(), hashlib.sha256).hexdigest()
+    headers['authorization'] = 'AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s' % (
+        ep['access_key'], scope, signed, sig)
+    req = urllib.request.Request('%s://%s%s?%s' % (scheme, host, path, query), headers=headers, method='GET')
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read().decode('utf-8', 'replace')
+    except urllib.error.HTTPError as x:
+        return x.code, x.read().decode('utf-8', 'replace')
+
+
+def _xml_text(body, tag):
+    m = re.search(r'<%s>([^<]*)</%s>' % (tag, tag), body)
+    return m.group(1) if m else ''
+
+
+def cmd_bucket_status(cfg, epname, bucket, pfx):
+    """Versioning and Object Lock settings of a bucket, read with the endpoint's own keys."""
+    ep = build_endpoint(find(cfg, 'endpoints', epname), effective_defaults(cfg)['engine'])
+    out = {'VERSIONING': 'unknown', 'OBJECT_LOCK': 'unknown', 'LOCK_MODE': '', 'LOCK_DAYS': '', 'ERROR': ''}
+    if ep['env_auth'] or not ep['secret_key']:
+        out['ERROR'] = 'cannot check with env_auth credentials'
+    else:
+        try:
+            st, body = s3_get(ep, bucket, 'versioning')
+            if st == 200:
+                out['VERSIONING'] = _xml_text(body, 'Status') or 'Off'
+            else:
+                out['ERROR'] = 'versioning: HTTP %d %s' % (st, _xml_text(body, 'Code'))
+            st, body = s3_get(ep, bucket, 'object-lock')
+            if st == 200:
+                out['OBJECT_LOCK'] = _xml_text(body, 'ObjectLockEnabled') or 'Off'
+                out['LOCK_MODE'] = _xml_text(body, 'Mode')
+                days, years = _xml_text(body, 'Days'), _xml_text(body, 'Years')
+                out['LOCK_DAYS'] = days or (str(int(years) * 365) if years.isdigit() else '')
+            elif st == 404 or 'ObjectLockConfigurationNotFound' in body:
+                out['OBJECT_LOCK'] = 'Off'
+            else:
+                out['ERROR'] = (out['ERROR'] + '; ' if out['ERROR'] else '') + \
+                    'object-lock: HTTP %d %s' % (st, _xml_text(body, 'Code'))
+        except OSError as x:
+            out['ERROR'] = 'cannot reach %s: %s' % (ep['endpoint'] or 'AWS', getattr(x, 'reason', x))
+    for k, v in out.items():
+        emit(pfx + k, v)
+
+
+# ---------- status (per-label inventory) / audit ----------
+def last_drill(bdir, label):
+    rep_dir = os.path.join(bdir, 'reports')
+    try:
+        names = sorted(n for n in os.listdir(rep_dir) if n.startswith('drill_%s_' % label))
+    except OSError:
+        return None
+    if not names:
+        return None
+    res, when = '', names[-1].rsplit('_', 1)[-1].replace('.txt', '')
+    with open(os.path.join(rep_dir, names[-1]), encoding='utf-8', errors='replace') as fh:
+        for line in fh:
+            if line.startswith('result:'):
+                res = line.split(':', 1)[1].strip()
+    return {'at': when, 'result': res}
+
+
+def build_status(bdir, host, version):
+    now = int(time.time())
+    labels = []
+    for lab in labels_in(bdir):
+        bs = list_backups(os.path.join(bdir, lab))
+        if not bs:
+            continue
+        goods = [b for b in bs if b[1]]
+        newest, m = bs[0][0], bs[0][2]
+        g = goods[0][2] if goods else {}
+        fin = int(g.get('finished_epoch') or (ts_epoch(goods[0][0]) if goods else 0))
+        labels.append({
+            'label': lab, 'source': m.get('source'), 'bucket': m.get('bucket'), 'format': m.get('format'),
+            'backups': len(bs), 'good_backups': len(goods), 'newest': newest, 'newest_verify': m.get('verify'),
+            'last_good': goods[0][0] if goods else None, 'last_good_age_s': (now - fin) if fin else None,
+            'objects': g.get('objects'), 'bytes': g.get('bytes'), 'skipped': g.get('skipped'),
+            'offsite': g.get('offsite') or None, 'encrypted': g.get('encrypted'), 'drill': last_drill(bdir, lab),
+        })
+    return {'host': host, 'tool': 'bucketool', 'version': version, 'backup_dir': bdir,
+            'generated': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)), 'labels': labels}
+
+
+def cmd_status(bdir, host, version, fmt):
+    st = build_status(bdir, host, version)
+    if fmt == 'json':
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return
+    if not st['labels']:
+        print('  (no backups in %s)' % bdir)
+        return
+    print('  %-28s %-18s %8s %9s %10s  %-10s %-10s %s' % ('LABEL', 'LAST GOOD', 'AGE', 'OBJECTS', 'SIZE',
+                                                         'VERIFY', 'OFFSITE', 'LAST DRILL'))
+    for l in st['labels']:
+        age = l['last_good_age_s']
+        agestr = '-' if age is None else ('%dh' % (age // 3600) if age < 172800 else '%dd' % (age // 86400))
+        d = l['drill']
+        print('  %-28s %-18s %8s %9s %10s  %-10s %-10s %s' % (
+            l['label'], l['last_good'] or 'NONE', agestr, l['objects'] or 0, human(l['bytes'] or 0),
+            l['newest_verify'] or '?', 'yes' if l['offsite'] else '-', ('%s %s' % (d['result'], d['at'])) if d else '-'))
+
+
+def cmd_event(path, pairs):
+    ev = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+    for p in pairs:
+        k, _, v = p.partition('=')
+        ev[k] = _coerce(v)
+    with open(path, 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(ev, ensure_ascii=False) + '\n')
+
+
+def cmd_audit(path, events, pairs):
+    rec = {}
+    for p in pairs:
+        k, _, v = p.partition('=')
+        rec[k] = _coerce(v)
+    rec['events'] = []
+    if events and os.path.isfile(events):
+        with open(events, encoding='utf-8') as fh:
+            rec['events'] = [json.loads(l) for l in fh if l.strip()]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+    with os.fdopen(fd, 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + '\n')
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 # ---------- main ----------
 def with_cfg(path):
     cfg = load_cfg(path)
@@ -1951,7 +2184,7 @@ def main():
         send_mail(with_cfg(a[1]), a[2])   # credentials resolve inside the helper, never via argv
         return
     cfg_modes = ('defaults', 'section', 'names', 'source', 'target', 'endpoint', 'url-endpoint',
-                 'label-policy', 'discover', 'bucket-owner', 'engines')
+                 'label-policy', 'discover', 'bucket-owner', 'engines', 'bucket-status')
     if mode in cfg_modes:
         cfg = with_cfg(a[1])
         if mode == 'defaults':
@@ -1984,6 +2217,8 @@ def main():
             cmd_label_policy(cfg, a[2], a[3])
         elif mode == 'discover':
             cmd_discover(cfg, a[2], a[3])
+        elif mode == 'bucket-status':
+            cmd_bucket_status(cfg, a[2], a[3], a[4])
         elif mode == 'bucket-owner':
             cmd_bucket_owner(cfg, a[2], a[3])
         return
@@ -2010,6 +2245,9 @@ def main():
         'buckets': lambda: cmd_buckets(a[1], a[2]),
         'list': lambda: cmd_list(a[1], a[2] if len(a) > 2 else ''),
         'metrics': lambda: cmd_metrics(a[1]),
+        'status': lambda: cmd_status(a[1], a[2], a[3], a[4] if len(a) > 4 else 'text'),
+        'event': lambda: cmd_event(a[1], a[2:]),
+        'audit': lambda: cmd_audit(a[1], a[2], a[3:]),
         'first-key': lambda: print(min(classify(load_listing(a[1]))[0], default='')),
         'aws-listing': lambda: cmd_aws_listing(a[1], a[2], a[3], a[4]),
         'aws-sync-args': lambda: cmd_aws_sync_args(a[1], a[2], a[3], a[4]),
@@ -2065,8 +2303,33 @@ kill_container() {
     if [[ -n $CONTAINER ]]; then docker kill "$CONTAINER" >/dev/null 2>&1 || true; CONTAINER=""; fi
 }
 
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+RUN_T0=$SECONDS
+CMD_NAME=""
+CMD_ARGS=""
+
+# One JSON line per run in defaults.audit_log: who ran what, when, and what came of it.
+write_audit() {
+    local rc="$1"
+    [[ -n ${CFG_AUDIT_LOG:-} && -n $CMD_NAME && -f $PY ]] || return 0
+    local who="${SUDO_USER:-${USER:-}}"
+    [[ -n $who ]] || who="$(id -un 2>/dev/null || echo "uid$(id -u)")"
+    python3 "$PY" audit "$CFG_AUDIT_LOG" "${RUNDIR:+$RUNDIR/audit.events}" \
+        "run_id=$RUN_ID" "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "host=$(hostname)" "user=$who" "uid=$(id -u)" \
+        "command=$CMD_NAME" "args=$CMD_ARGS" "exit=$rc" "duration_s=$(( SECONDS - RUN_T0 ))" \
+        "dry_run=$DRY_RUN" "version=$BUCKETOOL_VERSION" "config=${CONFIG:-}" 2>/dev/null \
+        || printf 'bucketool: cannot write audit log %s\n' "$CFG_AUDIT_LOG" >&2
+}
+
+event() {  # event key=value...   (recorded in this run's audit entry)
+    [[ -n ${CFG_AUDIT_LOG:-} && -n $RUNDIR ]] || return 0
+    cfgpy event "$RUNDIR/audit.events" "$@" 2>/dev/null || true
+}
+
 cleanup() {
+    local rc=$?
     kill_container
+    write_audit "$rc"
     rm -rf "$BOOT_DIR" 2>/dev/null || true
     [[ -n $RUNDIR && $RUNDIR == */.tmp/run.* ]] && rm -rf "$RUNDIR" 2>/dev/null
     return 0
@@ -2090,11 +2353,28 @@ if [[ -t 1 ]]; then C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_B=$'\e[36m'; 
 else C_R=''; C_G=''; C_Y=''; C_B=''; C_0=''; fi
 
 _ts() { date '+%Y-%m-%d %H:%M:%S'; }
-_write_log() { [[ -n $CFG_LOG_FILE ]] && printf '[%s] %s\n' "$(_ts)" "$1" >>"$CFG_LOG_FILE" 2>/dev/null || true; }
-log()  { $QUIET || printf '%s[%s]%s %s\n' "$C_B" "$(_ts)" "$C_0" "$*"; _write_log "$*"; }
-ok()   { $QUIET || printf '%s[%s] OK%s %s\n' "$C_G" "$(_ts)" "$C_0" "$*"; _write_log "OK: $*"; }
-warn() { printf '%s[%s] WARN%s %s\n' "$C_Y" "$(_ts)" "$C_0" "$*" >&2; _write_log "WARN: $*"; }
-err()  { printf '%s[%s] ERROR%s %s\n' "$C_R" "$(_ts)" "$C_0" "$*" >&2; _write_log "ERROR: $*"; }
+json_esc() {  # JSON string body (no quotes)
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+    printf '%s' "$s"
+}
+_write_log() {  # _write_log <level> <message>
+    [[ -n $CFG_LOG_FILE ]] || return 0
+    if [[ ${CFG_LOG_FORMAT:-text} == json ]]; then
+        printf '{"ts":"%s","level":"%s","run_id":"%s","host":"%s","command":"%s","msg":"%s"}\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$RUN_ID" "$(json_esc "${HOSTNAME:-}")" "$(json_esc "$CMD_NAME")" \
+            "$(json_esc "$2")" >>"$CFG_LOG_FILE" 2>/dev/null || true
+    else
+        local p=""
+        [[ $1 == info ]] || p="${1^^}: "
+        printf '[%s] %s%s\n' "$(_ts)" "$p" "$2" >>"$CFG_LOG_FILE" 2>/dev/null || true
+    fi
+}
+log()  { $QUIET || printf '%s[%s]%s %s\n' "$C_B" "$(_ts)" "$C_0" "$*"; _write_log info "$*"; }
+ok()   { $QUIET || printf '%s[%s] OK%s %s\n' "$C_G" "$(_ts)" "$C_0" "$*"; _write_log ok "$*"; }
+warn() { printf '%s[%s] WARN%s %s\n' "$C_Y" "$(_ts)" "$C_0" "$*" >&2; _write_log warn "$*"; }
+err()  { printf '%s[%s] ERROR%s %s\n' "$C_R" "$(_ts)" "$C_0" "$*" >&2; _write_log error "$*"; }
 die()  { err "$*"; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -2156,6 +2436,7 @@ load_config() {
     cfg_eval section "$CONFIG" metrics METRICS_
     cfg_eval section "$CONFIG" offsite OFFSITE_
     cfg_eval section "$CONFIG" drill DRILL_
+    cfg_eval section "$CONFIG" catalog CATALOG_
     [[ $CFG_BACKUP_DIR == /* ]] || die "defaults.backup_dir must be an absolute path"
     mkdir -p "$CFG_BACKUP_DIR" 2>/dev/null || die "cannot create backup_dir: $CFG_BACKUP_DIR"
     chmod 0700 "$CFG_BACKUP_DIR" 2>/dev/null || true
@@ -2165,6 +2446,11 @@ load_config() {
         mkdir -p "$(dirname "$CFG_LOG_FILE")" 2>/dev/null || true
         touch "$CFG_LOG_FILE" 2>/dev/null || { warn "cannot write $CFG_LOG_FILE — logging to the console only"; CFG_LOG_FILE=""; }
     fi
+    if [[ -n $CFG_AUDIT_LOG ]]; then
+        mkdir -p "$(dirname "$CFG_AUDIT_LOG")" 2>/dev/null || true
+        { : >>"$CFG_AUDIT_LOG"; } 2>/dev/null || die "cannot append to audit_log $CFG_AUDIT_LOG — fix it, or unset audit_log"
+    fi
+    write_meta_mapper
     if [[ $CFG_MIN_FREE_SPACE != *% ]] && (( $(to_bytes "$CFG_MIN_FREE_SPACE") < 0 )); then
         die "defaults.min_free_space: '$CFG_MIN_FREE_SPACE' is neither a size (20G) nor a percentage (10%)"
     fi
@@ -2363,7 +2649,34 @@ aws_s3() {  # aws_s3 <role> <s3-subcommand> args...
 #  A location is <role> <bucket> <prefix>; roles: SRC, DST (targets), OFF.
 # ===========================================================================
 gv() { eval "printf '%s' \"\${$1-}\""; }
-role_pfx() { case "$1" in SRC) echo SEP_ ;; DST) echo DEP_ ;; OFF) echo OEP_ ;; *) die "bad role $1" ;; esac; }
+role_pfx() { case "$1" in SRC) echo SEP_ ;; DST) echo DEP_ ;; OFF) echo OEP_ ;; CAT) echo CEP_ ;; *) die "bad role $1" ;; esac; }
+
+# Object metadata (Content-Type, Cache-Control, Content-Disposition, user metadata) travels as
+# user.* xattrs on the backup files. The mapper runs in both directions: it drops the file
+# attributes rclone would otherwise add to restored objects (mode, uid, atime ...) and, on
+# download, any such keys in object metadata, so a crafted object cannot make setuid files.
+write_meta_mapper() {
+    META_MAPPER="$RUNDIR/meta-map.sh"
+    cat >"$META_MAPPER" <<'MAPPER'
+#!/bin/sh
+exec awk 'BEGIN { RS = "\001" }
+{
+    gsub(/"(atime|btime|mode|uid|gid|rdev|tier)"[ \t]*:[ \t]*"[^"\\]*"[ \t\r\n]*,?/, "")
+    gsub(/,[ \t\r\n]*}/, "}")
+    printf "%s", $0
+}'
+MAPPER
+}
+
+meta_flags() {  # meta_flags <true|false> -> META array (rclone engine only)
+    META=()
+    [[ $1 == true ]] || return 0
+    if [[ $META_MAPPER == *[[:space:]]* ]]; then
+        warn "backup_dir contains a space: object metadata is not carried (rclone cannot run the mapper)"
+        return 0
+    fi
+    META=(-M --metadata-mapper "sh $META_MAPPER")
+}
 eng() { local e; e="$(gv "$(role_pfx "$1")ENGINE")"; printf '%s' "${e:-rclone}"; }
 rpath() { printf '%s:%s%s' "$1" "$2" "${3:+/$3}"; }
 s3url() { printf 's3://%s/%s' "$1" "${2:+$2/}"; }
@@ -2405,7 +2718,8 @@ s3_download() {  # s3_download <role> <bucket> <prefix> <data-dir> <keys-file> <
         mapfile -d '' -t xa <"$sd/aws.args"
         aws_s3 "$role" sync "$(s3url "$b" "$pre")" "$data" ${xa[@]+"${xa[@]}"}
     else
-        rclone_run copy --files-from-raw "$keys" --no-check-dest --fast-list --use-server-modtime \
+        meta_flags "${X_METADATA:-$CFG_METADATA}"
+        rclone_run copy --files-from-raw "$keys" --no-check-dest --fast-list --use-server-modtime ${META[@]+"${META[@]}"} \
             "$(rpath "$role" "$b" "$pre")" "$data"
     fi
 }
@@ -2473,10 +2787,11 @@ s3_upload() {  # s3_upload <role> <src-dir> <sel> <bucket> <prefix> <merge|skip-
         esac
     else
         local dest; dest="$(rpath "$role" "$b" "$pre")"
+        meta_flags "$CFG_METADATA"
         case "$mode" in
-            mirror) rclone_run sync "$(joinp "$src" "$scope")" "$(joinp "$dest" "$scope")" --s3-no-check-bucket ;;
-            skip-existing) rclone_run copy --ignore-existing --files-from-raw "$sel" --s3-no-check-bucket "$src" "$dest" ;;
-            *) rclone_run copy --files-from-raw "$sel" --s3-no-check-bucket "$src" "$dest" ;;
+            mirror) rclone_run sync "$(joinp "$src" "$scope")" "$(joinp "$dest" "$scope")" --s3-no-check-bucket ${META[@]+"${META[@]}"} ;;
+            skip-existing) rclone_run copy --ignore-existing --files-from-raw "$sel" --s3-no-check-bucket ${META[@]+"${META[@]}"} "$src" "$dest" ;;
+            *) rclone_run copy --files-from-raw "$sel" --s3-no-check-bucket ${META[@]+"${META[@]}"} "$src" "$dest" ;;
         esac
     fi
 }
@@ -2687,6 +3002,7 @@ hc_start() {
 }
 
 write_metrics() {
+    catalog_push
     [[ -n $METRICS_TEXTFILE_DIR ]] && ! $DRY_RUN || return 0
     local prom="$METRICS_TEXTFILE_DIR/bucketool.prom"
     { cfgpy metrics "$CFG_BACKUP_DIR" >"$prom.$$" && mv -f "$prom.$$" "$prom"; } 2>/dev/null \
@@ -2758,10 +3074,10 @@ pack_archive() {  # pack_archive <data-dir> <part-dir> <label>   (SRC_* loaded)
         for r in ${SRC_AGE_RECIPIENTS[@]+"${SRC_AGE_RECIPIENTS[@]}"}; do age_args+=(-r "$r"); done
         [[ -n $SRC_AGE_RECIPIENTS_FILE ]] && age_args+=(-R "$SRC_AGE_RECIPIENTS_FILE")
         out+=".age"
-        tar -C "$data" --format=pax --owner=0 --group=0 --numeric-owner \
+        tar -C "$data" --format=pax --owner=0 --group=0 --numeric-owner --xattrs --xattrs-include='user.*' \
             --null --verbatim-files-from -T "$members" -cf - | "${comp[@]}" | age "${age_args[@]}" >"$out.tmp" || return 1
     else
-        tar -C "$data" --format=pax --owner=0 --group=0 --numeric-owner \
+        tar -C "$data" --format=pax --owner=0 --group=0 --numeric-owner --xattrs --xattrs-include='user.*' \
             --null --verbatim-files-from -T "$members" -cf - | "${comp[@]}" >"$out.tmp" || return 1
     fi
     mv "$out.tmp" "$out"
@@ -2852,7 +3168,7 @@ backup_label() {  # backup_label <source-name> <bucket> <label>   (SRC_* loaded;
     local ldir="$CFG_BACKUP_DIR/$label" work="$RUNDIR/$label" ts prev prevman="" prevdata="" data mode
     local srcpath; srcpath="$(src_path "$bucket")"
     local engine; engine="$(eng SRC)"
-    X_TRANSFERS="$SRC_TRANSFERS"; X_CHECKERS="$SRC_CHECKERS"; X_BWLIMIT="$SRC_BWLIMIT"
+    X_TRANSFERS="$SRC_TRANSFERS"; X_CHECKERS="$SRC_CHECKERS"; X_BWLIMIT="$SRC_BWLIMIT"; X_METADATA="$SRC_METADATA"
     lock "label-$label" exclusive
     mkdir -p "$ldir" "$work"
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -2965,9 +3281,14 @@ backup_label() {  # backup_label <source-name> <bucket> <label>   (SRC_* loaded;
     # 10. off-site copy
     local st=0
     if [[ $OFFSITE_ENABLED == true ]] && ! $NO_OFFSITE; then
-        offsite_push "$label" "$b" "$prev" || { warn "$label: off-site copy failed: $(rclone_err)"; st=3; }
+        local ost=0
+        offsite_push "$label" "$b" "$prev" || ost=$?
+        if (( ost == 2 )); then st=1          # immutability policy not met: an alert, not a footnote
+        elif (( ost != 0 )); then warn "$label: off-site copy failed: $(rclone_err)"; st=3; fi
     fi
-    (( F_SKIPPED > 0 || F_WARNINGS > 0 )) && st=3
+    (( F_SKIPPED > 0 || F_WARNINGS > 0 )) && (( st == 0 )) && st=3
+    event type=backup "label=$label" "backup=$ts" "source=$name" "bucket=$bucket" "objects=$F_OBJECTS" \
+        "bytes=$F_BYTES" "skipped=$F_SKIPPED" "verify=$SRC_VERIFY-ok" "status=$st"
     local extra=""
     [[ $mode == snapshot ]] && extra=", $(human "$F_UNIQUE") new on disk"
     [[ $mode == cache ]] && extra=", archive $(human "$archive_bytes")"
@@ -2997,7 +3318,7 @@ backup_source() {  # backup_source <source-name>   (one subshell per label)
         ( trap kill_container EXIT; set -e; backup_label "$name" "$b" "$label" )
         st=$?
         set -e
-        (( st == 0 || st == 3 )) || err "$label: backup FAILED"
+        (( st == 0 || st == 3 )) || { err "$label: backup FAILED"; event type=backup "label=$label" status=1; }
         printf '%s\t%s\n' "$label" "$st" >>"$RUNDIR/results.tsv"
     done
 }
@@ -3046,33 +3367,59 @@ print(json.dumps({"status":int(sys.argv[2]),"results":[{"label":a,"status":int(b
 # ===========================================================================
 offsite_base() { printf '%s%s' "${OFFSITE_PREFIX:+$OFFSITE_PREFIX/}" "$1"; }   # key prefix inside OFFSITE_BUCKET
 
-offsite_push() {  # offsite_push <label> <backup-dir> <previous-backup-dir>
+# Immutability policy of the off-site bucket: checked before every upload when required.
+offsite_policy() {  # offsite_policy <label>  -> 0 ok, 1 not met
+    [[ $OFFSITE_REQUIRE_OBJECT_LOCK == true || $OFFSITE_REQUIRE_VERSIONING == true ]] || return 0
+    cfg_eval bucket-status "$CONFIG" "$OFFSITE_ENDPOINT" "$OFFSITE_BUCKET" BS_
+    if [[ -n $BS_ERROR && $BS_OBJECT_LOCK == unknown ]]; then
+        err "$1: cannot read the off-site bucket's protection settings ($BS_ERROR) — refusing to rely on it"; return 1
+    fi
+    if [[ $OFFSITE_REQUIRE_OBJECT_LOCK == true ]]; then
+        if [[ $BS_OBJECT_LOCK != Enabled || -z $BS_LOCK_MODE || -z $BS_LOCK_DAYS ]]; then
+            err "$1: off-site bucket $OFFSITE_BUCKET has no Object Lock default retention (lock=$BS_OBJECT_LOCK mode=${BS_LOCK_MODE:-none}) — copies would be deletable"
+            return 1
+        fi
+    fi
+    if [[ $OFFSITE_REQUIRE_VERSIONING == true && $BS_VERSIONING != Enabled ]]; then
+        err "$1: off-site bucket $OFFSITE_BUCKET has versioning ${BS_VERSIONING} — required by require_versioning"
+        return 1
+    fi
+    return 0
+}
+
+offsite_push() {  # offsite_push <label> <backup-dir> <previous-backup-dir>   (2 = protection policy not met)
     local label="$1" b="$2" prev="$3" ts fmt base state last=""
     use_endpoint "$OFFSITE_ENDPOINT" OFF OEP_
     ts="$(basename "$b")"; fmt="$(cfgpy meta-get "$b" format)"; base="$(offsite_base "$label")"
     state="$CFG_BACKUP_DIR/$label/.offsite"
     [[ -f $state ]] && last="$(<"$state")"
     if ! s3_bucket_exists OFF "$OFFSITE_BUCKET"; then
+        if [[ $OFFSITE_REQUIRE_OBJECT_LOCK == true ]]; then
+            err "$label: off-site bucket $OFFSITE_BUCKET does not exist — create it with Object Lock enabled (require_object_lock: true)"
+            return 2
+        fi
         s3_mkbucket OFF "$OFFSITE_BUCKET" || return 1
         log "created off-site bucket $OFFSITE_BUCKET"
     fi
+    offsite_policy "$label" || return 2
     if [[ $fmt == snapshot ]]; then
         local work="$RUNDIR/$label" cur
         cur="$(rpath OFF "$OFFSITE_BUCKET" "$base/current")"
+        meta_flags "$CFG_METADATA"
         if [[ $(eng OFF) == aws ]]; then
             log "$label: off-site: syncing current/ (aws)"
             aws_s3 OFF sync "$b/data" "$(s3url "$OFFSITE_BUCKET" "$base/current")" --delete || return 1
         elif [[ -n $prev && $last == "$(basename "$prev")" && -f $work/changed.txt ]]; then
             log "$label: off-site: $(wc -l <"$work/changed.txt") changed, $(wc -l <"$work/deleted.txt") deleted"
             if [[ -s $work/changed.txt ]]; then
-                rclone_run copy --files-from-raw "$work/changed.txt" --no-check-dest "$b/data" "$cur" || return 1
+                rclone_run copy --files-from-raw "$work/changed.txt" --no-check-dest ${META[@]+"${META[@]}"} "$b/data" "$cur" || return 1
             fi
             if [[ -s $work/deleted.txt ]]; then
                 rclone_run delete --files-from-raw "$work/deleted.txt" "$cur" || return 1
             fi
         else
             log "$label: off-site: full sync of current/ (first run, or off-site out of step)"
-            rclone_run sync "$b/data" "$cur" || return 1
+            rclone_run sync ${META[@]+"${META[@]}"} "$b/data" "$cur" || return 1
         fi
         s3_put_dir OFF "$b" "$OFFSITE_BUCKET" "$base/manifests/$ts" exclude-data || return 1
         printf '%s\n' "$ts" >"$state"
@@ -3128,6 +3475,7 @@ prune_all() {
             rm -rf "${ldir:?}/$ts"
             total=$(( total + freed )); removed=$(( removed + 1 ))
             log "pruned $lab/$ts ($why) — freed $(human "$freed")"
+            event type=prune "label=$lab" "backup=$ts" "reason=$why" "freed_bytes=$freed"
         done < <(cfgpy retention "$ldir" "$P_RETENTION_DAYS" "$P_RETENTION_MIN_KEEP" "$P_KEEP_DAILY" \
                      "$P_KEEP_WEEKLY" "$P_KEEP_MONTHLY" "$P_KEEP_YEARLY" "$now")
         # interrupted runs nobody will resume
@@ -3198,7 +3546,10 @@ cmd_verify() {
         lock "label-$lab" exclusive
         local rep; rep="$CFG_BACKUP_DIR/reports/verify_${lab}_$(basename "$b")_$(date -u +%Y%m%dT%H%M%SZ).txt"
         log "verifying $lab/$(basename "$b") ($level)"
-        if verify_backup "$b" "$level" "$rep"; then ok "$lab/$(basename "$b"): $level verification passed"
+        local vres=ok
+        verify_backup "$b" "$level" "$rep" || vres=failed
+        event type=verify "label=$lab" "backup=$(basename "$b")" "level=$level" "result=$vres"
+        if [[ $vres == ok ]]; then ok "$lab/$(basename "$b"): $level verification passed"
         else err "$lab/$(basename "$b"): verification FAILED (report: $rep)"; rc=1; fi
         if [[ -n $target ]]; then
             local sel="$RUNDIR/sel.txt"
@@ -3344,6 +3695,7 @@ restore_core() {
         cfgpy verify-tree "$b" "$todir" "$([[ $vlevel == full ]] && echo 1 || echo 0)" "$CFG_HASH_WORKERS" "" "$R_SEL" "" \
             || die "restored files do not match the backup"
         ok "restored $S_COUNT object(s) into $todir"
+        event type=restore "label=$label" "backup=$(basename "$b")" "to_dir=$todir" "objects=$S_COUNT" "bytes=$S_BYTES"
         return 0
     fi
 
@@ -3354,6 +3706,8 @@ restore_core() {
         [[ -n $m ]] && { s3_marker DST "$TGT_BUCKET" "$TGT_PREFIX" "$m" || warn "cannot recreate folder marker $m"; }
     done <"$R_SEL.markers"
     ok "restored $S_COUNT object(s) into $DEP_URL $dest"
+    event type=restore "label=$label" "backup=$(basename "$b")" "target=$target" "bucket=$TGT_BUCKET" \
+        "prefix=$TGT_PREFIX" "mode=$mode" "objects=$S_COUNT" "bytes=$S_BYTES"
     [[ $vlevel == none ]] && return 0
     verify_target "$b" "$target" "$R_SEL" "$vlevel" "$R_SRCDIR" || die "restored objects do not match the backup"
     ok "target $target verified ($vlevel)"
@@ -3458,7 +3812,9 @@ cmd_drill() {
                 echo "RTO:     ${rto}s (restore + full verification)"
                 echo "result:  $([[ $drc == 0 ]] && echo PASS || echo FAIL)"
             } | tee "$rep"
-            (( drc == 0 )) && ok "drill $lab passed (RTO ${rto}s)" || { err "drill $lab FAILED"; rc=1; }
+            event type=drill "label=$lab" "backup=$(basename "$R_BACKUP")" "target=$target" "rto_s=$rto" \
+                "result=$([[ $drc == 0 ]] && echo PASS || echo FAIL)"
+            if (( drc == 0 )); then ok "drill $lab passed (RTO ${rto}s)"; else err "drill $lab FAILED"; rc=1; fi
         done
     done
     notify "$rc" "drill: $([[ $rc == 0 ]] && echo passed || echo FAILED) (${names[*]})"
@@ -3484,6 +3840,16 @@ cmd_test() {
     rm -f "$probe" "$probe.l"
     log "    free: $(human "$(df -B1 --output=avail "$CFG_BACKUP_DIR" | tail -1)"), inodes free: $(df --output=iavail "$CFG_BACKUP_DIR" | tail -1 | tr -d ' ')"
     for n in flock sha256sum tar; do have "$n" || { err "$n is missing"; rc=1; }; done
+    if [[ $CFG_METADATA == true ]]; then
+        if python3 -c 'import os,sys; p=sys.argv[1]; open(p,"w").close(); os.setxattr(p,"user.bucketool","1"); os.unlink(p)' \
+               "$CFG_BACKUP_DIR/.tmp/xattr.$$" 2>/dev/null; then
+            ok "backup_dir keeps user xattrs: object metadata is backed up"
+        else
+            rm -f "$CFG_BACKUP_DIR/.tmp/xattr.$$"
+            warn "backup_dir does not take user xattrs: object metadata (Content-Type, user metadata) will not be kept"
+        fi
+    fi
+    [[ -n $CFG_AUDIT_LOG ]] && ok "audit log: $CFG_AUDIT_LOG"
 
     while read -r n; do
         [[ -n $n ]] || continue
@@ -3510,6 +3876,9 @@ cmd_test() {
             err "$n: cannot list $(src_path "$SRC_BUCKET"): $(rclone_err)"; rc=1; continue
         fi
         ok "$n: $(src_path "$SRC_BUCKET") readable ($(eng SRC))"
+        if [[ $SRC_METADATA == true && ( $(eng SRC) == aws || $SRC_FORMAT == zip ) ]]; then
+            warn "    object metadata is not kept with $([[ $(eng SRC) == aws ]] && echo 'engine aws' || echo 'format zip') — use engine rclone with snapshot or tar formats"
+        fi
         if $deep; then
             filter_flags
             s3_list SRC "$SRC_BUCKET" "$SRC_PREFIX" "$RUNDIR/t.json" filtered || { err "$n: full listing failed: $(rclone_err)"; rc=1; continue; }
@@ -3549,10 +3918,17 @@ cmd_test() {
         elif s3_buckets OFF "$RUNDIR/t-off.json"; then
             warn "offsite: bucket $OFFSITE_BUCKET does not exist yet — the first copy creates it (needs CreateBucket permission)"
         else err "offsite: $OEP_URL not reachable: $(rclone_err)"; rc=1; fi
-        if $deep && $off_ok; then
-            local ver; ver="$(s3_versioning OFF "$OFFSITE_BUCKET" || true)"
-            if [[ $ver == *Enabled* ]]; then ok "    bucket versioning enabled (point-in-time history for snapshots)"
-            else warn "    bucket versioning is ${ver:-off}: off-site snapshots keep only the newest state"; fi
+        if $off_ok; then
+            cfg_eval bucket-status "$CONFIG" "$OFFSITE_ENDPOINT" "$OFFSITE_BUCKET" BS_
+            [[ -n $BS_ERROR ]] && warn "    cannot read bucket settings: $BS_ERROR"
+            if [[ $BS_VERSIONING == Enabled ]]; then ok "    versioning enabled (point-in-time history for snapshots)"
+            else warn "    versioning is $BS_VERSIONING: off-site snapshots keep only the newest state"; fi
+            if [[ $BS_OBJECT_LOCK == Enabled && -n $BS_LOCK_MODE ]]; then
+                ok "    Object Lock: $BS_LOCK_MODE, ${BS_LOCK_DAYS} days default retention — copies cannot be deleted early"
+            else
+                warn "    no Object Lock default retention: anyone with these keys can delete the off-site copies"
+            fi
+            if ! offsite_policy offsite; then rc=1; fi
         fi
     fi
     # Alerts: what is switched on, and would it have fired for this run? `test`
@@ -3630,6 +4006,26 @@ cmd_discover() {
     done
 }
 
+cmd_status() {
+    local fmt=text
+    [[ ${1:-} == --json ]] && fmt=json
+    $JSON_OUT && fmt=json
+    cfgpy status "$CFG_BACKUP_DIR" "$(hostname)" "$BUCKETOOL_VERSION" "$fmt"
+}
+
+# Each host publishes its status to one central bucket: hosts/<hostname>.json.
+catalog_push() {
+    [[ ${CATALOG_ENABLED:-false} == true ]] && ! $DRY_RUN || return 0
+    local cfile="$RUNDIR/catalog.json" key
+    key="${CATALOG_PREFIX:+$CATALOG_PREFIX/}hosts/$(hostname).json"
+    cfgpy status "$CFG_BACKUP_DIR" "$(hostname)" "$BUCKETOOL_VERSION" json >"$cfile" || return 0
+    use_endpoint "$CATALOG_ENDPOINT" CAT CEP_
+    if [[ $(eng CAT) == aws ]]; then aws_s3 CAT cp "$cfile" "s3://$CATALOG_BUCKET/$key" >/dev/null
+    else rclone_run copyto "$cfile" "CAT:$CATALOG_BUCKET/$key"; fi \
+        || { warn "catalog: cannot publish status to $CATALOG_BUCKET/$key: $(rclone_err)"; return 0; }
+    log "catalog: status published to $CATALOG_BUCKET/$key"
+}
+
 cmd_list() {
     local n
     printf '%sSources%s\n' "$C_B" "$C_0"
@@ -3644,16 +4040,20 @@ cmd_list() {
 #  SELF-UPDATE / PARSE-URL
 # ===========================================================================
 cmd_self_update() {
-    local check_only=false force=false
+    local check_only=false force=false unverified=false
     while (( $# )); do
         case "$1" in
             --check) check_only=true; shift ;;
             --force) force=true; shift ;;
             --main)  BUCKETOOL_UPDATE_CHANNEL=main; shift ;;
             --release) BUCKETOOL_UPDATE_CHANNEL=release; shift ;;
-            *) die "self-update: unknown option $1 (--check, --force, --main, --release)" ;;
+            --unverified) unverified=true; shift ;;
+            *) die "self-update: unknown option $1 (--check, --force, --main --unverified, --release)" ;;
         esac
     done
+    if [[ $BUCKETOOL_UPDATE_CHANNEL == main && -z $BUCKETOOL_UPDATE_URL ]] && ! $unverified; then
+        die "self-update --main installs the development branch without a checksum — add --unverified to accept that"
+    fi
     have curl || die "self-update needs curl (or update with: git pull && sudo ./install.sh)"
     local tmp="$BOOT_DIR/bucketool.new" url="$BUCKETOOL_UPDATE_URL" ref=""
     if [[ -z $url ]]; then
@@ -3677,7 +4077,7 @@ cmd_self_update() {
         [[ -n $want && "$(sha256sum "$tmp" | awk '{print $1}')" == "$want" ]] || die "checksum mismatch for $url — refusing"
         ok "checksum verified against the release's SHA256SUMS"
     fi
-    head -1 "$tmp" | grep -q '^#!/usr/bin/env bash' || die "downloaded file is not a shell script"
+    [[ "$(head -1 "$tmp")" == '#!/usr/bin/env bash' ]] || die "downloaded file is not a shell script"
     local newv
     newv="$(sed -n 's/^readonly BUCKETOOL_VERSION="\([^"]*\)".*/\1/p' "$tmp" | head -1)"
     [[ -n $newv ]] || die "downloaded file carries no BUCKETOOL_VERSION — refusing"
@@ -3723,6 +4123,7 @@ COMMANDS
           [--create] [--verify none|quick|full] [--force-source]
   drill [NAME] [-t SCRATCH]      Restore the newest backup into a scratch target, verify it fully,
                                  clean up, report RPO/RTO
+  status [--json]                Newest good backup, age, verify, off-site and drill result per label
   list [LABEL]                   Sources, targets, backups and what hardlinks save on disk
   prune                          Apply retention now (local and off-site)
   test [--deep]                  Check rclone, disk, endpoints, buckets, targets, keys
@@ -3775,6 +4176,10 @@ main() {
     done
     [[ -n $cmd ]] || { usage; exit 2; }
     printf '%s\n' "$BUCKETOOL_PY" >"$PY"
+    CMD_NAME="$cmd"
+    # recorded in the audit log: never with credentials from a URL
+    CMD_ARGS="$(printf '%s ' ${rest[@]+"${rest[@]}"} | sed -E 's#(://)[^/@ ]*@#\1****@#g; s/ $//')"
+    case "$cmd" in _py|parse-url) CMD_NAME="" ;; esac
     case "$cmd" in
         parse-url) cmd_parse_url ${rest[@]+"${rest[@]}"}; exit $? ;;
         self-update|update) cmd_self_update ${rest[@]+"${rest[@]}"}; exit $? ;;
@@ -3789,6 +4194,7 @@ main() {
         verify)   cmd_verify ${rest[@]+"${rest[@]}"} ;;
         restore)  cmd_restore ${rest[@]+"${rest[@]}"} ;;
         drill)    cmd_drill ${rest[@]+"${rest[@]}"} ;;
+        status)   cmd_status ${rest[@]+"${rest[@]}"} ;;
         list)     cmd_list ${rest[@]+"${rest[@]}"} ;;
         prune)    cmd_prune ;;
         test)     cmd_test ${rest[@]+"${rest[@]}"} ;;

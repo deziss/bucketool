@@ -43,6 +43,12 @@ examples in `/etc/bucketool`, and never touches an existing `bucketool.yml` / `b
 `--systemd` enables the nightly backup timer and the weekly verify/drill timer.
 Re-running it is the whole update; without a checkout use `sudo bucketool self-update`.
 
+The timers run as an unprivileged **`bucketool`** account that install.sh creates: the config is
+`root:bucketool 0640`, `backup_dir` belongs to the account, and the units may write only the paths
+the config names (a drop-in in `bucketool-*.service.d/10-install.conf`, regenerated on every install).
+An existing install keeps running as root until you move it: `sudo ./install.sh --systemd --user bucketool --chown`.
+Give the account native rclone (`--with-rclone`) rather than `--docker-group`, which is root-equivalent.
+
 Requirements: `bash` 4.4+, `python3` (stdlib only; PyYAML is used if present), GNU coreutils/tar,
 `flock`, and one S3 client: `rclone` ≥ 1.66, `aws` CLI v2, or `docker` (then the pinned
 `rclone/rclone` or `amazon/aws-cli` image is used).
@@ -175,6 +181,25 @@ Pin a different image with `defaults.aws_image`, or force the container even whe
 installed with `defaults.rclone: docker` (that setting governs both clients). Credentials reach
 aws-cli as environment variables inside a subshell only (`AWS_SHARED_CREDENTIALS_FILE=/dev/null`
 unless `env_auth: true`), never on its command line or in `~/.aws`.
+
+## Enterprise features
+
+| Need | What bucketool does | Config |
+|---|---|---|
+| Faithful restores | Content-Type, Cache-Control, Content-Disposition/Encoding and user metadata (`x-amz-meta-*`) are kept as `user.*` xattrs on the backup files (and inside tar archives) and put back on restore. File attributes are never added to restored objects, and object metadata can never set modes or owners on the backup host. | `metadata: true` (default; rclone engine, snapshot and tar formats) |
+| Ransomware-resistant copies | The off-site bucket's Object Lock default retention and versioning are read before every copy (built-in SigV4 client, any engine). With `require_object_lock`, a bucket whose copies could be deleted fails the run instead of quietly accepting it. | `offsite.require_object_lock`, `offsite.require_versioning` |
+| Audit trail | One JSON record per run in `audit_log`: run id, user (`SUDO_USER` aware), host, command, arguments (URL credentials masked), exit code, duration, and every backup, restore, prune, verify and drill it did. install.sh makes the file append-only (`chattr +a`) where the filesystem allows. | `audit_log: /var/log/bucketool-audit/audit.jsonl` |
+| Central logging | `log_format: json` writes one JSON object per line (`ts`, `level`, `run_id`, `host`, `command`, `msg`) for Loki, ELK, Splunk or journald forwarding. | `log_format: json` |
+| Secrets managers | Any credential can come from a command (`*_cmd`): Vault, AWS Secrets Manager, GCP Secret Manager, sops, pass, 1Password CLI. Its output is the secret; it is never logged and never on a command line. `*_file` covers systemd `LoadCredential=` and Kubernetes secrets. | `secret_key_cmd: "vault kv get -field=secret_key secret/minio"` |
+| Least privilege | Services run as the `bucketool` account; the config is root-owned and only readable by it. | `install.sh --user` |
+| Fleet view | `bucketool status` (or `--json`) shows each label's newest good backup, its age, verification, off-site copy and last drill result. With `catalog:` every host publishes that JSON to one central bucket (`hosts/<hostname>.json`) after each run — point a dashboard or a check at it. | `catalog: { enabled, endpoint, bucket, prefix }` |
+| Supply chain | `self-update` installs only releases whose `SHA256SUMS` match; following `main` needs `--main --unverified`. | — |
+
+```bash
+bucketool status                       # per-label: last good backup, age, verify, off-site, last drill
+bucketool status --json | jq '.labels[] | select(.last_good_age_s > 93600)'   # anything older than 26 h
+sudo tail -1 /var/log/bucketool-audit/audit.jsonl | jq '{user, command, exit, events}'
+```
 
 ## Everyday use
 
@@ -360,6 +385,10 @@ notify:
 offsite: { enabled: true, endpoint: offsite_s3, bucket: s3-backups, prefix: host01, retention_days: 90 }
 ```
 
+- For copies nobody can delete early, create the off-site bucket with **Object Lock** and a default
+  retention (e.g. `mc mb --with-lock` + `mc retention set --default COMPLIANCE 30d`, or the AWS
+  console), and set `require_object_lock: true`: every run checks the bucket before uploading and
+  fails loudly if the protection is gone.
 - Snapshots keep `<prefix>/<label>/current/` in step with the newest backup, uploading only the
   objects that changed and deleting the ones that went away. Each backup's manifest goes to
   `<label>/manifests/<timestamp>/`. **Turn on bucket versioning** (and a lifecycle rule for
@@ -377,12 +406,16 @@ offsite: { enabled: true, endpoint: offsite_s3, bucket: s3-backups, prefix: host
 - `umask 077`; `backup_dir` is made `0700`; the age identity file must be `0600`.
 - A backup is as sensitive as the bucket. Keep `backup_dir` on an encrypted disk, or use
   `encrypt: age`.
+- Services run unprivileged; secrets can come from a secrets manager (`*_cmd`) instead of the env file;
+  every run is recorded in the audit log.
 - Restores never delete without `--mode mirror` and a confirmation; drills only use targets marked
   `scratch: true`, refuse a non-empty scratch bucket, and delete only the keys they wrote.
 
 ## Limits
 
-- Object metadata (Content-Type, user metadata, tags, ACLs) and object versions are not backed up.
+- Object tags, ACLs, non-current object versions and per-object retention settings are not backed up.
+  Object metadata is kept with the rclone engine and the snapshot/tar formats, not with `engine: aws`
+  or `format: zip`; `test` says when a source loses it.
 - Objects whose names cannot be files (`a` next to `a/b`, `//`, `..`, segments over 255 bytes, line
   breaks) and objects in GLACIER/DEEP_ARCHIVE storage are skipped and listed in `skipped.jsonl`
   (exit 3). `test --deep` reports them up front.
