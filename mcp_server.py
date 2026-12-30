@@ -348,7 +348,7 @@ class Server(object):
             obj['truncated'] = res.truncated
             return structured(obj)
         try:
-            job = self.jobs.start(name, args.get('source', ''), argv)
+            job = self.jobs.start(name, args.get(t.get('arg', 'source'), ''), argv)
         except Busy as e:
             return structured({'error': str(e)}, True)
         return structured(job.describe())
@@ -367,8 +367,8 @@ class Server(object):
             return ok(mid, {'protocolVersion': v if v in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                             'capabilities': {'tools': {'listChanged': False}},
                             'serverInfo': {'name': self.ctx.name + '-mcp', 'version': self.ctx.version},
-                            'instructions': 'Read tools always; backup_source and verify_backup only when the operator '
-                                            'enabled writes. Source names come from list_config.'})
+                            'instructions': 'Read tools always; the tools that change something exist only when the '
+                                            'operator enabled writes. Use the list and config tools to see the names.'})
         if method == 'ping':
             return ok(mid, {})
         if method == 'tools/list':
