@@ -24,6 +24,7 @@ jobs:
           bash -n bucketool.sh && bash -n install.sh
           ./bucketool.sh --version && ./bucketool.sh --help > /dev/null
           python3 tests/test_py.py
+          python3 tests/test_mcp.py
 
       - name: release notes from the changelog
         run: |
@@ -32,11 +33,11 @@ jobs:
           [ -s notes.md ] || printf 'See [CHANGELOG.md](CHANGELOG.md).\n' > notes.md
 
       - name: checksums
-        run: sha256sum bucketool.sh install.sh > SHA256SUMS
+        run: sha256sum bucketool.sh install.sh mcp_server.py > SHA256SUMS
 
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --latest \
-            bucketool.sh install.sh SHA256SUMS
+            bucketool.sh install.sh mcp_server.py SHA256SUMS

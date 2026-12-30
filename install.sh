@@ -7,6 +7,7 @@
 #
 #   sudo ./install.sh                  # install or update
 #   sudo ./install.sh --systemd        # ...and enable the nightly backup + weekly verify timers
+#   sudo ./install.sh --mcp --user bucketool --chown   # ...and install (not enable) the MCP unit; never as root
 #   sudo ./install.sh --with-rclone    # ...and put a checksum-verified rclone in $PREFIX/bin
 #   sudo ./install.sh --user NAME      # service account the timers run as (default: bucketool;
 #                                      #   an existing install keeps running as root unless asked)
@@ -22,6 +23,7 @@ CONF="${CONF:-/etc/bucketool}"
 RCLONE_VERSION="${RCLONE_VERSION:-1.75.2}"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WITH_SYSTEMD=false
+WITH_MCP=false
 WITH_RCLONE=false
 RUN_USER=""
 DO_CHOWN=false
@@ -29,6 +31,7 @@ DOCKER_GROUP=false
 while (( $# )); do
     case "$1" in
         --systemd) WITH_SYSTEMD=true ;;
+        --mcp) WITH_MCP=true ;;
         --with-rclone) WITH_RCLONE=true ;;
         --user) RUN_USER="${2:?--user needs a name}"; shift ;;
         --user=*) RUN_USER="${1#--user=}" ;;
@@ -44,6 +47,7 @@ say() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31mERROR\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ -f "$SRC/bucketool.sh" ]] || die "run this from an bucketool checkout (no bucketool.sh next to install.sh)"
+[[ -f "$SRC/mcp_server.py" ]] || die "mcp_server.py is missing next to install.sh — refusing an incomplete install"
 bash -n "$SRC/bucketool.sh" || die "bucketool.sh does not parse — refusing to install it"
 
 OLD=""
@@ -52,6 +56,7 @@ NEW="$(sed -n 's/^readonly BUCKETOOL_VERSION="\([^"]*\)".*/\1/p' "$SRC/bucketool
 
 install -d -m 0755 "$PREFIX" "$CONF" "$(dirname "$BIN")"
 install -m 0755 "$SRC/bucketool.sh" "$PREFIX/bucketool.sh"
+install -m 0644 "$SRC/mcp_server.py" "$PREFIX/mcp_server.py"     # `bucketool mcp` serves it; self-update refreshes it
 for f in README.md SOP.md TROUBLESHOOTING.md CHANGELOG.md; do
     [[ -f "$SRC/$f" ]] && install -m 0644 "$SRC/$f" "$PREFIX/$f"
 done
@@ -172,17 +177,22 @@ else
     DROPIN_USER="$RUN_USER"
 fi
 
+# the writable paths of the units follow the config, so they never drift from it
+# ('-' = optional: a path that does not exist yet does not stop the unit)
+unit_rw_paths() {
+    local rw="$X_BACKUP_DIR -/var/log/bucketool"
+    [[ -n $X_LOG_FILE ]] && rw+=" -$(dirname "$X_LOG_FILE")"
+    [[ -n $X_AUDIT_LOG ]] && rw+=" -$(dirname "$X_AUDIT_LOG")"
+    [[ -n $M_TEXTFILE_DIR ]] && rw+=" -$M_TEXTFILE_DIR"
+    printf '%s' "$rw"
+}
+
 if $WITH_SYSTEMD; then
     for u in bucketool-backup.service bucketool-backup.timer bucketool-verify.service bucketool-verify.timer; do
         install -m 0644 "$SRC/systemd/$u" "/etc/systemd/system/$u"
     done
     if [[ -n $DROPIN_USER ]]; then
-        # account and writable paths follow the config, so the units never drift from it
-        # '-' = optional: a path that does not exist yet does not stop the unit
-        rw="$X_BACKUP_DIR -/var/log/bucketool"
-        [[ -n $X_LOG_FILE ]] && rw+=" -$(dirname "$X_LOG_FILE")"
-        [[ -n $X_AUDIT_LOG ]] && rw+=" -$(dirname "$X_AUDIT_LOG")"
-        [[ -n $M_TEXTFILE_DIR ]] && rw+=" -$M_TEXTFILE_DIR"
+        rw="$(unit_rw_paths)"
         for svc in bucketool-backup bucketool-verify; do
             install -d -m 0755 "/etc/systemd/system/$svc.service.d"
             printf '[Service]\nUser=%s\nGroup=%s\nReadWritePaths=\nReadWritePaths=%s\n' \
@@ -193,6 +203,20 @@ if $WITH_SYSTEMD; then
     systemctl daemon-reload
     systemctl enable --now bucketool-backup.timer bucketool-verify.timer
     say "timers enabled — check: systemctl list-timers 'bucketool-*'"
+fi
+
+# The MCP unit is opt-in (--mcp). It is installed, never enabled, and never runs as root.
+if $WITH_MCP; then
+    [[ $EUID -eq 0 ]] || die "--mcp needs sudo: it installs the bucketool-mcp unit"
+    if [[ $DROPIN_USER == root || -z $DROPIN_USER ]]; then
+        die "refusing --mcp: the service account is root, and the MCP server must not run as root. Re-run with an unprivileged account: sudo ./install.sh --mcp --user bucketool --chown"
+    fi
+    install -m 0644 "$SRC/systemd/bucketool-mcp.service" /etc/systemd/system/bucketool-mcp.service
+    install -d -m 0755 /etc/systemd/system/bucketool-mcp.service.d
+    printf '[Service]\nUser=%s\nGroup=%s\nReadWritePaths=\nReadWritePaths=%s\n' \
+        "$DROPIN_USER" "$RUN_GROUP" "$(unit_rw_paths)" >/etc/systemd/system/bucketool-mcp.service.d/10-install.conf
+    systemctl daemon-reload
+    say "MCP unit installed as $DROPIN_USER but NOT enabled: set mcp.enabled and the key first; then: systemctl enable --now bucketool-mcp"
 fi
 
 if [[ -n $OLD && $OLD != "$NEW" ]]; then say "updated bucketool v$OLD -> v$NEW"

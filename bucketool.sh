@@ -26,7 +26,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly BUCKETOOL_VERSION="1.3.0"
+readonly BUCKETOOL_VERSION="1.4.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME SCRIPT_DIR
@@ -714,6 +714,8 @@ SECTION_DEFAULTS = {
                 'require_object_lock': False, 'require_versioning': False},
     'catalog': {'enabled': False, 'endpoint': '', 'bucket': '', 'prefix': 'bucketool-catalog'},
     'drill': {'target': '', 'sources': []},
+    'mcp': {'enabled': False, 'listen': '127.0.0.1', 'port': 8765, 'token_env': 'BUCKETOOL_MCP_KEY',
+            'token_file': '', 'writes': False},
 }
 
 
@@ -723,6 +725,15 @@ def emit_section(cfg, name, pfx):
     if not isinstance(given, dict):
         die('%s: must be a mapping' % name)
     node.update(given)
+    if name == 'mcp':
+        for k in node:
+            if k not in SECTION_DEFAULTS['mcp']:
+                die('mcp: unknown setting %r (typo?)' % k)
+        node['enabled'] = as_bool(node['enabled'], 'mcp.enabled')
+        node['writes'] = as_bool(node['writes'], 'mcp.writes')
+        if not isinstance(node['port'], int) or isinstance(node['port'], bool) or not 1 <= node['port'] <= 65535:
+            die('mcp.port must be a number between 1 and 65535')
+        node['listen'] = str(node['listen'])
     if name == 'offsite':
         node['enabled'] = as_bool(node['enabled'], 'offsite.enabled')
         node['prefix'] = str(node.get('prefix') or '').strip('/')
@@ -2623,6 +2634,32 @@ def cmd_audit(path, events, pairs):
         os.fsync(fh.fileno())
 
 
+# ---------- MCP key ----------
+def mcp_key(cfg):
+    """The API key for `bucketool mcp`: from env_file (named by mcp.token_env) or from mcp.token_file.
+    Printed once, to be captured by the shell and handed to the server through its environment."""
+    node = dict(SECTION_DEFAULTS['mcp'])
+    node.update(cfg.get('mcp') or {})
+    if node['token_file']:
+        path = os.path.expanduser(expand(str(node['token_file'])))
+        try:
+            st = os.stat(path)
+            if st.st_mode & 0o004:
+                die('mcp.token_file %s is readable by everybody; chmod 0640 it' % path)
+            with open(path, encoding='utf-8') as fh:
+                val = fh.read().strip()
+        except OSError:
+            die('mcp.token_file %s cannot be read' % path)
+    else:
+        name = str(node['token_env'])
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            die('mcp.token_env must be the NAME of a variable in env_file (e.g. BUCKETOOL_MCP_KEY)')
+        val = os.environ.get(name, '').strip()
+    if len(val) < 32:
+        die('mcp: the API key is missing or shorter than 32 characters (set it in env_file, never on the command line)')
+    return val
+
+
 # ---------- main ----------
 def with_cfg(path):
     cfg = load_cfg(path)
@@ -2654,7 +2691,7 @@ def main():
         return
     cfg_modes = ('defaults', 'section', 'names', 'source', 'target', 'endpoint', 'url-endpoint',
                  'label-policy', 'discover', 'bucket-owner', 'engines', 'bucket-status', 'fetch-props',
-                 'put-props', 'versions-plan', 'versions-fetch', 'put-versions', 'versioning')
+                 'put-props', 'versions-plan', 'versions-fetch', 'put-versions', 'versioning', 'mcp-key')
     if mode in cfg_modes:
         cfg = with_cfg(a[1])
         if mode == 'defaults':
@@ -2662,6 +2699,8 @@ def main():
                 emit(a[2] + k.upper(), v)
         elif mode == 'section':
             emit_section(cfg, a[2], a[3])
+        elif mode == 'mcp-key':
+            print(mcp_key(cfg))
         elif mode == 'names':
             for e in entries(cfg, a[2]):
                 if a[2] != 'sources' or as_bool(e.get('enabled', True), 'enabled'):
@@ -4698,6 +4737,36 @@ cmd_list() {
 }
 
 # ===========================================================================
+#  MCP (read tools always; backup and verify only with mcp.writes: true)
+# ===========================================================================
+cmd_mcp() {
+    local listen="" port="" server key
+    local allow_root=false
+    while (( $# )); do
+        case "$1" in
+            --listen) listen="${2:?--listen needs an address}"; shift 2 ;;
+            --port)   port="${2:?--port needs a number}"; shift 2 ;;
+            --allow-root) allow_root=true; shift ;;
+            *) die "mcp: unknown option $1 (--listen ADDRESS, --port NUMBER, --allow-root)" ;;
+        esac
+    done
+    cfg_eval section "$CONFIG" mcp MCP_
+    [[ ${MCP_ENABLED:-false} == true ]] || die "mcp is off: set mcp.enabled: true in $CONFIG (the key goes in env_file)"
+    server="$(dirname "$SCRIPT_PATH")/mcp_server.py"
+    [[ -f $server ]] || die "$server is missing: run 'sudo bucketool self-update' or 'sudo ./install.sh'"
+    key="$(cfgpy mcp-key "$CONFIG")" || exit 1
+    local -a extra=()
+    if [[ ${MCP_WRITES:-false} == true ]]; then extra+=(--writes); fi
+    if $allow_root; then extra+=(--allow-root); fi
+    rm -rf "$RUNDIR"                       # exec below: no EXIT trap would clean the run directory
+    # the key travels in the environment of the server only, never on its command line
+    export BUCKETOOL_MCP_KEY="$key"
+    exec python3 "$server" --name bucketool --version "$BUCKETOOL_VERSION" --script "$SCRIPT_PATH" \
+        --config "$CONFIG" --key-env BUCKETOOL_MCP_KEY --listen "${listen:-$MCP_LISTEN}" \
+        --port "${port:-$MCP_PORT}" ${extra[@]+"${extra[@]}"}
+}
+
+# ===========================================================================
 #  SELF-UPDATE / PARSE-URL
 # ===========================================================================
 cmd_self_update() {
@@ -4727,13 +4796,23 @@ cmd_self_update() {
         fi
         url="https://raw.githubusercontent.com/${BUCKETOOL_REPO}/${ref}/bucketool.sh"
     fi
-    log "fetching ${ref:+$ref — }$url"
-    curl -fsSL --max-time 60 "$url" -o "$tmp" || die "cannot download $url"
+    # mcp_server.py is a second file of every release, next to the script
+    local mcp_dir mcp_path mcp_url mcp_tmp="$BOOT_DIR/mcp_server.new"
+    mcp_dir="$(dirname "$SCRIPT_PATH")"; mcp_path="$mcp_dir/mcp_server.py"
+    if [[ -n $BUCKETOOL_UPDATE_URL ]]; then mcp_url="${BUCKETOOL_UPDATE_URL%/*}/mcp_server.py"
+    elif [[ $ref == main ]]; then mcp_url="https://raw.githubusercontent.com/${BUCKETOOL_REPO}/main/mcp_server.py"
+    else mcp_url="https://github.com/${BUCKETOOL_REPO}/releases/download/${ref}/mcp_server.py"; fi
+    local sums="$BOOT_DIR/SHA256SUMS" checked=false
     if [[ -z $BUCKETOOL_UPDATE_URL && $ref != main ]]; then
-        # releases publish SHA256SUMS next to the script
-        local sums="$BOOT_DIR/SHA256SUMS" want
+        # releases publish SHA256SUMS next to the script and mcp_server.py
         curl -fsSL --max-time 30 "https://github.com/${BUCKETOOL_REPO}/releases/download/${ref}/SHA256SUMS" -o "$sums" \
             || die "release $ref has no SHA256SUMS — refusing an unverifiable update"
+        checked=true
+    fi
+    log "fetching ${ref:+$ref — }$url"
+    curl -fsSL --max-time 60 "$url" -o "$tmp" || die "cannot download $url"
+    if $checked; then
+        local want
         want="$(awk '$2 == "bucketool.sh" || $2 == "*bucketool.sh" {print $1}' "$sums")"
         [[ -n $want && "$(sha256sum "$tmp" | awk '{print $1}')" == "$want" ]] || die "checksum mismatch for $url — refusing"
         ok "checksum verified against the release's SHA256SUMS"
@@ -4743,21 +4822,48 @@ cmd_self_update() {
     newv="$(sed -n 's/^readonly BUCKETOOL_VERSION="\([^"]*\)".*/\1/p' "$tmp" | head -1)"
     [[ -n $newv ]] || die "downloaded file carries no BUCKETOOL_VERSION — refusing"
     bash -n "$tmp" || die "downloaded file has a syntax error — refusing"
+    local same=false companion_missing=false
+    [[ $newv == "$BUCKETOOL_VERSION" ]] && same=true
+    [[ -f $mcp_path ]] || companion_missing=true
     if ! $force; then
-        if [[ $newv == "$BUCKETOOL_VERSION" ]]; then ok "already up to date (v$BUCKETOOL_VERSION)"; return 0; fi
-        if [[ "$(printf '%s\n%s\n' "$newv" "$BUCKETOOL_VERSION" | sort -V | tail -1)" == "$BUCKETOOL_VERSION" ]]; then
-            ok "installed v$BUCKETOOL_VERSION is newer than v$newv — nothing to do (--force to install it anyway)"; return 0
+        # the script is current but its mcp_server.py is missing (an install from before MCP): fetch only that
+        if $same && ! $companion_missing; then ok "already up to date (v$BUCKETOOL_VERSION)"; return 0; fi
+        if ! $same; then
+            # a remote that is behind this one is not an update (an older branch, or a rolled-back release)
+            if [[ "$(printf '%s\n%s\n' "$newv" "$BUCKETOOL_VERSION" | sort -V | tail -1)" == "$BUCKETOOL_VERSION" ]]; then
+                ok "installed v$BUCKETOOL_VERSION is newer than v$newv — nothing to do (--force to install it anyway)"; return 0
+            fi
         fi
     fi
+    if $check_only; then
+        if $same; then warn "mcp_server.py is missing beside $SCRIPT_PATH: run: sudo $SCRIPT_NAME self-update"; return 10; fi
+        log "installed v$BUCKETOOL_VERSION — available v$newv"
+        warn "update available: v$BUCKETOOL_VERSION -> v$newv (run: $SCRIPT_NAME self-update)"; return 10
+    fi
     log "installed v$BUCKETOOL_VERSION — available v$newv"
-    $check_only && { warn "update available: v$BUCKETOOL_VERSION -> v$newv (run: $SCRIPT_NAME self-update)"; return 10; }
     $DRY_RUN && { ok "dry run: would replace $SCRIPT_PATH with v$newv"; return 0; }
+    # fetch and check mcp_server.py before anything is swapped
+    curl -fsSL --max-time 60 "$mcp_url" -o "$mcp_tmp" || die "cannot download $mcp_url (the release has no mcp_server.py) — refusing a partial update"
+    if $checked; then
+        local want_mcp
+        want_mcp="$(awk '$2 == "mcp_server.py" || $2 == "*mcp_server.py" {print $1}' "$sums")"
+        [[ -n $want_mcp && "$(sha256sum "$mcp_tmp" | awk '{print $1}')" == "$want_mcp" ]] || die "checksum mismatch for mcp_server.py — refusing"
+    fi
+    python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$mcp_tmp" 2>/dev/null \
+        || die "downloaded mcp_server.py does not parse — refusing"
+    [[ -w $mcp_dir ]] || die "$mcp_dir is not writable — re-run with sudo"
+    if $same && ! $force; then
+        install -m 0644 "$mcp_tmp" "$mcp_path" || die "could not install $mcp_path"
+        ok "installed mcp_server.py v$BUCKETOOL_VERSION beside $SCRIPT_PATH (the script was already current)"
+        return 0
+    fi
     [[ -w $SCRIPT_PATH ]] || die "$SCRIPT_PATH is not writable — re-run with sudo"
     local bak="${SCRIPT_PATH}.v${BUCKETOOL_VERSION}.bak"
     cp -p "$SCRIPT_PATH" "$bak" || die "cannot keep a backup at $bak"
     cp "$tmp" "${SCRIPT_PATH}.new" && chmod 0755 "${SCRIPT_PATH}.new" && mv -f "${SCRIPT_PATH}.new" "$SCRIPT_PATH" \
         || die "could not install the new version (old one untouched at $SCRIPT_PATH)"
-    ok "updated $SCRIPT_PATH: v$BUCKETOOL_VERSION -> v$newv  (previous kept at $(basename "$bak"))"
+    install -m 0644 "$mcp_tmp" "$mcp_path" || die "could not install $mcp_path (run: sudo $SCRIPT_NAME self-update)"
+    ok "updated $SCRIPT_PATH: v$BUCKETOOL_VERSION -> v$newv  (previous kept at $(basename "$bak")); mcp_server.py refreshed"
 }
 
 cmd_parse_url() {
@@ -4792,6 +4898,8 @@ COMMANDS
   discover [--endpoint E | --url URL] [--sizes]
                                  Buckets on a server and which the config does not cover
   parse-url URL                  Show how an s3:// endpoint URL is read (secret masked)
+  mcp [--listen A] [--port N]    Serve read tools (and, with mcp.writes, backup/verify) over HTTP
+                                 with an API key; see README "MCP"
   self-update [--check]          Install the newest release of bucketool
 
 GLOBAL OPTIONS
@@ -4862,6 +4970,7 @@ main() {
         prune)    cmd_prune ;;
         test)     cmd_test ${rest[@]+"${rest[@]}"} ;;
         discover) cmd_discover ${rest[@]+"${rest[@]}"} ;;
+        mcp)      cmd_mcp ${rest[@]+"${rest[@]}"} ;;
         *) echo "unknown command: $cmd (see -h)" >&2; exit 2 ;;
     esac
     exit 0

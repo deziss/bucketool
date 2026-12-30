@@ -27,6 +27,8 @@ Hardening checklist for production:
 - `audit_log` on a filesystem that supports `chattr +a`, shipped to your log system with
   `log_format: json`;
 - `self-update` from releases only (checksummed); never `--main --unverified` in production.
+- MCP (`mcp:`) only if you need it: keep it on localhost or behind TLS, keep the key (32+ characters) in
+  env_file, and leave `writes: false` unless an agent must start backups.
 
 Backups contain your data: protect `backup_dir`, the env file and the age identity file with
 filesystem permissions or disk encryption — bucketool cannot defend a host that is already
