@@ -425,9 +425,10 @@ mcp:
 BUCKETOOL_MCP_KEY=<openssl rand -hex 32>
 ```
 
-Then `bucketool mcp`, or install the unit with `sudo ./install.sh --systemd` and run
-`sudo systemctl enable --now bucketool-mcp` (the installer does not enable it). A key shorter
-than 32 characters, or an unknown `mcp:` setting, stops the start.
+Then `bucketool mcp`. It refuses to run as root unless you pass `--allow-root`. The optional unit is
+installed only with `sudo ./install.sh --mcp --user bucketool --chown` (never as root, and never enabled):
+then `sudo systemctl enable --now bucketool-mcp`. A key shorter than 32 characters, or an unknown `mcp:`
+setting, stops the start.
 
 | Tool | Kind | What it does |
 |---|---|---|
@@ -437,7 +438,7 @@ than 32 characters, or an unknown `mcp:` setting, stops the start.
 | `check_setup` | read | `bucketool test`: tools, disk, endpoints, buckets, keys (contacts the servers) |
 | `get_version` | read | version of the installed script |
 | `get_job_status` | read | the latest background action: running, succeeded, failed, output end |
-| `backup_source` | write | back up one configured source, in the background (only with `writes: true`) |
+| `backup_source` | write, destructive | back up one configured source, in the background (only with `writes: true`). The run also applies the retention policy, as the nightly run does: older backups beyond it are deleted |
 | `verify_backup` | write | verify the newest backup of one source, `quick` or `full`, in the background |
 
 Restore, migrate, prune, self-update and any path or address from the caller are not offered.
@@ -459,9 +460,13 @@ Requests from a browser origin other than the server's own are refused (403), bo
 1 MiB, and a wrong or missing key gets 401. Keep the port on localhost or behind a TLS proxy: the key
 travels in every request.
 
-`self-update` installs `mcp_server.py` next to the script, checksum-verified from the same release,
-and refuses the whole update if that file is missing. An install from before the release that adds MCP has no
-`mcp_server.py` until you run `sudo bucketool self-update` or `sudo ./install.sh`.
+`self-update` installs `mcp_server.py` next to the script, checksum-verified from the same release, and
+refuses the whole update if that file is missing. It also fetches the file when the script is already
+current but the file is missing; `bucketool self-update --check` reports that case (exit 10).
+
+Upgrading from 1.3.0: the old updater swaps only the script. Run `sudo bucketool self-update` twice:
+the first run installs the new script, the second fetches `mcp_server.py`. Or re-run the checkout's
+`sudo ./install.sh`, which installs both.
 
 ## Security
 

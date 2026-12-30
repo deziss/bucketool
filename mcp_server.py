@@ -27,6 +27,10 @@ MAX_BODY = 1 << 20              # 1 MiB request limit
 OUTPUT_CAP = 64 * 1024          # bytes of script output kept per answer
 WAIT_SECONDS = 10               # how long a write call waits before it answers "running"
 MIN_KEY_LENGTH = 32
+SOCKET_TIMEOUT = 30             # seconds a connection may stay silent
+MAX_CONCURRENT = 4              # tools/call answers running at once; more get 429
+SLACK = 4096                    # extra bytes read before masking and cutting the output
+LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 LOG = True                      # one line per request on stderr: method and path only
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
 ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]')
@@ -140,11 +144,12 @@ TOOLS = [
      'annotations': dict(readOnly=True, destructive=False, idempotent=True, openWorld=False)},
     {'name': 'backup_source', 'kind': 'job', 'write': True, 'argv': t_backup,
      'title': 'Start a backup',
-     'description': 'Start a backup of one configured source. It runs in the background: the answer says whether it '
-                    'finished or is still running, and get_job_status reports the rest.',
+     'description': 'Start a backup of one configured source, in the background: the answer says whether it finished '
+                    'or is still running, and get_job_status reports the rest. The run also applies the retention '
+                    'policy, as the nightly run does, so older backups beyond it are deleted.',
      'schema': {'type': 'object', 'properties': {'source': SOURCE}, 'required': ['source'],
                 'additionalProperties': False},
-     'annotations': dict(readOnly=False, destructive=False, idempotent=False, openWorld=True)},
+     'annotations': dict(readOnly=False, destructive=True, idempotent=False, openWorld=True)},
     {'name': 'verify_backup', 'kind': 'job', 'write': True, 'argv': t_verify,
      'title': 'Verify the latest backup',
      'description': 'Verify the newest backup of one source: quick checks sizes and checksums, full re-hashes every '
@@ -170,17 +175,30 @@ def mask(text, key):
     return text
 
 
-def clean(raw, key):
+def clean(raw, key, keep='head'):
+    """Strip colours, decode, MASK, and only then cut to OUTPUT_CAP: a cut can never leave a secret
+    half-masked. keep='head' keeps the start of the output (reads), keep='tail' its end (jobs,
+    where a failure is at the end)."""
     text = ANSI_RE.sub('', raw.decode('utf-8', 'replace')).replace('\r', '')
-    truncated = len(text.encode('utf-8')) > OUTPUT_CAP
-    if truncated:
-        text = text.encode('utf-8')[:OUTPUT_CAP].decode('utf-8', 'ignore') + '\n[output truncated]'
-    return mask(text, key), truncated
+    text = mask(text, key)
+    data = text.encode('utf-8')
+    if len(data) <= OUTPUT_CAP:
+        return text, False
+    if keep == 'head':
+        return data[:OUTPUT_CAP].decode('utf-8', 'ignore') + '\n[output truncated]', True
+    return '[output truncated, the start is not shown]\n' + data[-OUTPUT_CAP:].decode('utf-8', 'ignore'), True
 
 
 class Result(object):
     def __init__(self, rc, text, truncated, timed_out=False):
         self.rc, self.text, self.truncated, self.timed_out = rc, text, truncated, timed_out
+
+
+def signal_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass
 
 
 class Ctx(object):
@@ -189,31 +207,71 @@ class Ctx(object):
         self.script, self.config = args.script, args.config
         self.key = key
         self.key_env = args.key_env
+        self._procs = set()
+        self._plock = threading.Lock()
 
-    def execute(self, argv, timeout):
-        """Run the script with a fixed argument list: no shell, own process group, capped output."""
-        env = {k: v for k, v in os.environ.items() if k != self.key_env}
+    def execute(self, argv, timeout, keep='head'):
+        """Run the script with a fixed argument list: no shell, own process group, output read as it
+        comes and capped (memory stays bounded), killed when it outlasts the timeout."""
+        env = {k: v for k, v in os.environ.items() if k != self.key_env and not k.endswith('_SCHEDULED')}
         env.update(NO_COLOR='1', TERM='dumb')
-        env.pop('BUCKETOOL_SCHEDULED', None)     # a caller-started run is never a scheduled one
         proc = subprocess.Popen([self.script] + list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, env=env, start_new_session=True, close_fds=True)
-        timed_out = False
+        with self._plock:
+            self._procs.add(proc)
+        expired = []
+
+        def expire():
+            expired.append(True)
+            signal_group(proc, signal.SIGKILL)
+
+        timer = threading.Timer(timeout, expire)
+        timer.daemon = True
+        timer.start()
+        buf, total, limit = bytearray(), 0, OUTPUT_CAP + SLACK
         try:
-            raw, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            raw, _ = proc.communicate()
-        text, truncated = clean(raw or b'', self.key)
-        return Result(proc.returncode, text, truncated, timed_out)
+            fd = proc.stdout.fileno()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if keep == 'head':
+                    if len(buf) < limit:
+                        buf += chunk[:limit - len(buf)]
+                else:
+                    buf += chunk
+                    if len(buf) > limit:
+                        del buf[:len(buf) - limit]
+            proc.wait()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                signal_group(proc, signal.SIGKILL)
+                proc.wait()
+            with self._plock:
+                self._procs.discard(proc)
+            proc.stdout.close()
+        text, truncated = clean(bytes(buf), self.key, keep)
+        return Result(proc.returncode, text, truncated or total > OUTPUT_CAP, bool(expired))
+
+    def stop_all(self, grace=5.0):
+        """Server shutdown: running scripts get SIGTERM, then SIGKILL; no child outlives the server."""
+        with self._plock:
+            procs = list(self._procs)
+        for p in procs:
+            signal_group(p, signal.SIGTERM)
+        end = time.time() + grace
+        for p in procs:
+            while p.poll() is None and time.time() < end:
+                time.sleep(0.05)
+            if p.poll() is None:
+                signal_group(p, signal.SIGKILL)
 
 
 class Job(object):
-    def __init__(self, jid, tool, source):
-        self.id, self.tool, self.source = jid, tool, source
+    def __init__(self, jid, tool, label, detail):
+        self.id, self.tool, self.source, self.detail = jid, tool, label, detail
         self.state, self.rc, self.text = 'running', None, ''
         self.started, self.finished = time.time(), None
         self.done = threading.Event()
@@ -221,6 +279,8 @@ class Job(object):
     def describe(self):
         d = {'job_id': self.id, 'tool': self.tool, 'source': self.source, 'state': self.state,
              'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.started))}
+        if self.detail:
+            d['detail'] = self.detail
         if self.finished:
             d['finished'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.finished))
             d['exit_status'] = self.rc
@@ -237,23 +297,26 @@ class Jobs(object):
         self.last = None
         self.seq = 0
 
-    def start(self, tool, source, argv):
+    def start(self, tool, label, argv, detail=''):
         with self.lock:
             if self.last is not None and self.last.state == 'running':
                 raise Busy('Another action is already running (job %d, %s of %s): wait for it to finish, '
                            'check it with get_job_status, then try again.'
                            % (self.last.id, self.last.tool, self.last.source))
             self.seq += 1
-            job = Job(self.seq, tool, source)
+            job = Job(self.seq, tool, label, detail)
             self.last = job
         threading.Thread(target=self._run, args=(job, argv), daemon=True).start()
         job.done.wait(WAIT_SECONDS)
         return job
 
     def _run(self, job, argv):
-        res = self.ctx.execute(argv, JOB_TIMEOUT)
+        res = self.ctx.execute(argv, JOB_TIMEOUT, keep='tail')
         job.rc, job.text = res.rc, res.text
-        job.state = 'timed_out' if res.timed_out else ('succeeded' if res.rc in (0, 3) else 'failed')
+        if res.timed_out:
+            job.state = 'timed_out'
+        else:
+            job.state = 'succeeded' if res.rc in (0, 3) else 'failed'
         job.finished = time.time()
         job.done.set()
 
@@ -264,12 +327,6 @@ class Jobs(object):
         if job_id is not None and job_id != job.id:
             return {'state': 'unknown', 'message': 'only the latest job (%d) is kept' % job.id}
         return job.describe()
-
-
-class ToolFailed(Exception):
-    def __init__(self, message):
-        Exception.__init__(self, message)
-        self.message = message
 
 
 def check_args(schema, args):
@@ -308,9 +365,11 @@ class Server(object):
         self.key = key
         self.writes = args.writes
         self.jobs = Jobs(self.ctx)
+        self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
         self.tools = {t['name']: t for t in TOOLS if self.writes or not t['write']}
         self.status_schema = {'type': 'object', 'properties': {'job_id': {'type': 'integer', 'minimum': 1}},
                               'additionalProperties': False}
+        self.job_names = ', '.join(t['name'] for t in TOOLS if t['kind'] == 'job')
 
     def tool_list(self):
         out = []
@@ -321,8 +380,8 @@ class Server(object):
                         'annotations': {'readOnlyHint': a['readOnly'], 'destructiveHint': a['destructive'],
                                         'idempotentHint': a['idempotent'], 'openWorldHint': a['openWorld']}})
         out.append({'name': 'get_job_status', 'title': 'Action status',
-                    'description': 'Report the latest background action (backup or verify): running, succeeded or failed, '
-                                   'with the end of its output. Use it after backup_source or verify_backup.',
+                    'description': 'Report the latest background action (%s): running, succeeded or failed, with the '
+                                   'end of its output. Use it after starting one.' % self.job_names,
                     'inputSchema': self.status_schema,
                     'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True,
                                     'openWorldHint': False}})
@@ -336,19 +395,20 @@ class Server(object):
         if t is None:
             raise KeyError(name)
         check_args(t['schema'], args)
-        argv = t['argv'](self.ctx, args)
+        res = t['argv'](self.ctx, args)
+        argv, detail = res if isinstance(res, tuple) else (res, '')
         if t['kind'] == 'read':
-            res = self.ctx.execute(argv, TOOL_TIMEOUT)
-            if res.timed_out:
+            r = self.ctx.execute(argv, TOOL_TIMEOUT)
+            if r.timed_out:
                 return structured({'error': 'the script did not answer within %d seconds' % TOOL_TIMEOUT}, True)
-            if res.rc != 0:
+            if r.rc != 0:
                 return structured({'error': 'the script failed (status %s); its output ends: %s'
-                                   % (res.rc, res.text[-500:].strip())}, True)
-            obj = t['parse'](self.ctx, res.text, res.rc, args) if 'parse' in t else {'output': res.text}
-            obj['truncated'] = res.truncated
+                                   % (r.rc, r.text[-500:].strip())}, True)
+            obj = t['parse'](self.ctx, r.text, r.rc, args) if 'parse' in t else {'output': r.text}
+            obj['truncated'] = r.truncated
             return structured(obj)
         try:
-            job = self.jobs.start(name, args.get(t.get('arg', 'source'), ''), argv)
+            job = self.jobs.start(name, args.get(t.get('arg', 'source'), ''), argv, detail)
         except Busy as e:
             return structured({'error': str(e)}, True)
         return structured(job.describe())
@@ -396,6 +456,8 @@ def make_handler(server, allowed_origins, key):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = 'mcp'
         sys_version = ''
+        # a client that connects and stays silent must not hold a thread before it has signed in
+        timeout = SOCKET_TIMEOUT
 
         def log_message(self, fmt, *a):          # the path only: never headers or a key
             if LOG:
@@ -455,11 +517,18 @@ def make_handler(server, allowed_origins, key):
                 return self.reply(400, err(None, -32600, 'batches are not part of MCP 2025-06-18; send one message'))
             if isinstance(msg, dict) and 'method' not in msg:
                 return self.reply(202)          # a response from the client
+            busy = isinstance(msg, dict) and msg.get('method') == 'tools/call'
+            if busy and not server.slots.acquire(blocking=False):
+                return self.reply(429, err(msg.get('id'), -32000, 'too many calls are running; retry in a moment'),
+                                  {'Retry-After': '1'})
             try:
                 answer = server.dispatch(msg)
             except Exception:                   # internals are not shown to the caller
                 sys.stderr.write('internal error while answering a request\n')
                 answer = err(msg.get('id') if isinstance(msg, dict) else None, -32603, 'internal error')
+            finally:
+                if busy:
+                    server.slots.release()
             if answer is None:
                 return self.reply(202)
             return self.reply(200, answer)
@@ -487,6 +556,11 @@ def load_key(args):
     return key
 
 
+def refuses_root(allow_root, euid):
+    """A server that listens must not run as root unless the operator says so explicitly."""
+    return euid == 0 and not allow_root
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(prog='mcp_server.py')
     p.add_argument('--name', required=True)
@@ -498,17 +572,24 @@ def parse_args(argv):
     p.add_argument('--listen', default='127.0.0.1')
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--writes', action='store_true')
+    p.add_argument('--allow-root', action='store_true')
     return p.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if refuses_root(args.allow_root, os.geteuid()):
+        sys.exit('refusing to serve as root: run it as the unprivileged service account (see the README), '
+                 'or pass --allow-root if you really mean it')
     key = load_key(args)
     os.environ.pop(args.key_env, None)          # the key lives in this process only
     server = Server(args, key)
     allowed = set('http://%s:%d' % (h, args.port) for h in ('localhost', '127.0.0.1', args.listen))
     httpd = http.server.ThreadingHTTPServer((args.listen, args.port), make_handler(server, allowed, key))
     httpd.daemon_threads = True
+    if args.listen not in LOOPBACK:
+        sys.stderr.write('WARNING: listening on %s without TLS: the API key travels in clear text; keep the port '
+                         'on localhost or put a TLS proxy in front\n' % args.listen)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
     mode = 'writes on' if args.writes else 'read-only'
     sys.stderr.write('%s MCP on http://%s:%d/mcp (%s)\n' % (args.name, args.listen, args.port, mode))
@@ -517,6 +598,7 @@ def main(argv=None):
         httpd.serve_forever()
     finally:
         httpd.server_close()
+        server.ctx.stop_all()                   # a running script does not outlive the server
 
 
 if __name__ == '__main__':
