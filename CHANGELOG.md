@@ -1,14 +1,21 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2026-12-30
 
 - **MCP endpoint** (`bucketool mcp`): read tools (sources and targets, backups, health, configuration
-  check, version, background job status) over Streamable HTTP with an API key; backup and verify
-  only with `mcp.writes: true`. Off by default; the key comes from env_file (`mcp.token_env`) or a
-  file (`mcp.token_file`). Optional, not enabled, `bucketool-mcp.service` unit. `mcp_server.py` is
-  installed by `install.sh` and refreshed by `self-update`; the release attaches it and lists it in
-  SHA256SUMS.
-
+  check, version, background job status) over Streamable HTTP with an API key. Off by default: set
+  `mcp.enabled: true`, and the key (32+ characters) in env_file (`mcp.token_env`) or a file
+  (`mcp.token_file`). Writes only with `mcp.writes: true`: `backup_source` and `verify_backup`.
+  `backup_source` is marked destructive: its run applies the retention policy, as the nightly run does.
+- **Never as root**: `bucketool mcp` refuses to run as uid 0 unless `--allow-root` is given. The optional
+  unit `bucketool-mcp.service` is installed only by `install.sh --mcp`, never enabled, and `--mcp` refuses a
+  root service account (use `--user bucketool --chown`).
+- **Hardening**: a 30-second socket timeout; output is read as it comes and capped, and masked before it is
+  cut; at most 4 calls at once (more get 429); a warning on stderr for a non-loopback address; a running
+  script is killed when the server stops and when a job outlasts its timeout.
+- **Self-update** fetches `mcp_server.py` from the same release, checked against `SHA256SUMS`, also when
+  the script is current but the file is missing; `--check` reports that case.
+- Upgrading from 1.3.0: run `sudo bucketool self-update` twice (or re-run the checkout's `install.sh`).
 ## 1.3.0 — 2026-12-12
 
 - **Object tags** (`tags: true`) and **ACLs** (`acls: true`) are backed up — one request per new or

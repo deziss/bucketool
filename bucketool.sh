@@ -26,7 +26,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly BUCKETOOL_VERSION="1.3.0"
+readonly BUCKETOOL_VERSION="1.4.0"
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME SCRIPT_DIR
