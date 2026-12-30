@@ -402,6 +402,67 @@ offsite: { enabled: true, endpoint: offsite_s3, bucket: s3-backups, prefix: host
 - Off-site snapshots are plain files. For encrypted off-site copies use an archive format with
   `encrypt: age`.
 
+## MCP (AI hosts over HTTP)
+
+`bucketool mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io) over
+Streamable HTTP (`POST /mcp`, JSON answers, no session) so an agent host can ask about the backups.
+It is off until you set it up, and it needs no other software: the server is `mcp_server.py`, the
+standard library only.
+
+Switch it on in the config, and put the key in the env file (never on the command line):
+
+```yaml
+mcp:
+  enabled: true              # off by default
+  listen: 127.0.0.1          # keep it on localhost
+  port: 8765
+  token_env: BUCKETOOL_MCP_KEY   # the variable in env_file holding the key
+  writes: false              # true also allows backup_source and verify_backup
+```
+
+```bash
+# /etc/bucketool/bucketool.env (mode 0600): at least 32 characters
+BUCKETOOL_MCP_KEY=<openssl rand -hex 32>
+```
+
+Then `bucketool mcp`, or install the unit with `sudo ./install.sh --systemd` and run
+`sudo systemctl enable --now bucketool-mcp` (the installer does not enable it). A key shorter
+than 32 characters, or an unknown `mcp:` setting, stops the start.
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `list_config` | read | sources and targets, credentials masked |
+| `list_backups` | read | backups of every source, or of one (`source`) |
+| `get_status` | read | newest good backup, its age, last verify, off-site copy, drill |
+| `check_setup` | read | `bucketool test`: tools, disk, endpoints, buckets, keys (contacts the servers) |
+| `get_version` | read | version of the installed script |
+| `get_job_status` | read | the latest background action: running, succeeded, failed, output end |
+| `backup_source` | write | back up one configured source, in the background (only with `writes: true`) |
+| `verify_backup` | write | verify the newest backup of one source, `quick` or `full`, in the background |
+
+Restore, migrate, prune, self-update and any path or address from the caller are not offered.
+Source names must be configured names; the server never passes anything else to the script.
+Only one write runs at a time; a second is refused until the first has finished.
+
+Connect with curl (the key stays in your shell, not in the config):
+
+```bash
+K=...   # your key
+curl -s http://127.0.0.1:8765/mcp -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+curl -s http://127.0.0.1:8765/mcp -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status","arguments":{}}}'
+```
+
+Any MCP client that supports Streamable HTTP and a bearer token works with the same URL and header.
+Requests from a browser origin other than the server's own are refused (403), bodies are limited to
+1 MiB, and a wrong or missing key gets 401. Keep the port on localhost or behind a TLS proxy: the key
+travels in every request.
+
+`self-update` installs `mcp_server.py` next to the script, checksum-verified from the same release,
+and refuses the whole update if that file is missing. An install from before the release that adds MCP has no
+`mcp_server.py` until you run `sudo bucketool self-update` or `sudo ./install.sh`.
+
 ## Security
 
 - Credentials only through environment variables (`RCLONE_CONFIG_*`); rclone runs with an empty

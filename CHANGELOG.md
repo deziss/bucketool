@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **MCP endpoint** (`bucketool mcp`): read tools (sources and targets, backups, health, configuration
+  check, version, background job status) over Streamable HTTP with an API key; backup and verify
+  only with `mcp.writes: true`. Off by default; the key comes from env_file (`mcp.token_env`) or a
+  file (`mcp.token_file`). Optional, not enabled, `bucketool-mcp.service` unit. `mcp_server.py` is
+  installed by `install.sh` and refreshed by `self-update`; the release attaches it and lists it in
+  SHA256SUMS.
+
 ## 1.3.0 — 2026-12-12
 
 - **Object tags** (`tags: true`) and **ACLs** (`acls: true`) are backed up — one request per new or
