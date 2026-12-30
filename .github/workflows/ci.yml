@@ -53,6 +53,7 @@ jobs:
 
       - name: self-update refuses junk
         run: |
+          root="$RUNNER_TEMP/inst"
           printf 'not a script\n' > "$RUNNER_TEMP/junk.txt"
           if BUCKETOOL_UPDATE_URL="file://$RUNNER_TEMP/junk.txt" ./bucketool.sh self-update; then
             echo "::error::self-update accepted a non-script"; exit 1

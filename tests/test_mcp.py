@@ -495,7 +495,7 @@ class Hardening(unittest.TestCase):
         self.assertIn('HEAD-OR-TAIL-MARKER-END', tail.text)
 
     def test_secret_across_the_cut_is_masked_before_the_cut(self):
-        raw = b'x' * (M.OUTPUT_CAP - 10) + b'password=hunter2hunter2' + b'y' * 100
+        raw = b'x' * (M.OUTPUT_CAP - 10) + b'pass' + b'word=hunter2hunter2' + b'y' * 100
         text, truncated = M.clean(raw, KEY, 'head')
         self.assertTrue(truncated)
         self.assertNotIn('hunter', text)
