@@ -1,0 +1,28 @@
+[Unit]
+Description=bucketool MCP server (HTTP, API key; serves only when mcp.enabled is true)
+Documentation=file:/opt/bucketool/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Installed but not enabled. User, Group and ReadWritePaths come from install.sh
+# (service.d/10-install.conf), like the backup units. The key is read from env_file, never from here.
+LogsDirectory=bucketool
+Environment=BUCKETOOL_CONFIG=/etc/bucketool/bucketool.yml
+ExecStart=/opt/bucketool/bucketool.sh mcp
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Must match defaults.backup_dir (and log_file / audit_log directories).
+ReadWritePaths=/backup/s3 /var/log
+
+[Install]
+WantedBy=multi-user.target

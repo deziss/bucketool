@@ -44,6 +44,7 @@ say() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31mERROR\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ -f "$SRC/bucketool.sh" ]] || die "run this from an bucketool checkout (no bucketool.sh next to install.sh)"
+[[ -f "$SRC/mcp_server.py" ]] || die "mcp_server.py is missing next to install.sh — refusing an incomplete install"
 bash -n "$SRC/bucketool.sh" || die "bucketool.sh does not parse — refusing to install it"
 
 OLD=""
@@ -52,6 +53,7 @@ NEW="$(sed -n 's/^readonly BUCKETOOL_VERSION="\([^"]*\)".*/\1/p' "$SRC/bucketool
 
 install -d -m 0755 "$PREFIX" "$CONF" "$(dirname "$BIN")"
 install -m 0755 "$SRC/bucketool.sh" "$PREFIX/bucketool.sh"
+install -m 0644 "$SRC/mcp_server.py" "$PREFIX/mcp_server.py"     # `bucketool mcp` serves it; self-update refreshes it
 for f in README.md SOP.md TROUBLESHOOTING.md CHANGELOG.md; do
     [[ -f "$SRC/$f" ]] && install -m 0644 "$SRC/$f" "$PREFIX/$f"
 done
@@ -173,7 +175,8 @@ else
 fi
 
 if $WITH_SYSTEMD; then
-    for u in bucketool-backup.service bucketool-backup.timer bucketool-verify.service bucketool-verify.timer; do
+    for u in bucketool-backup.service bucketool-backup.timer bucketool-verify.service bucketool-verify.timer \
+             bucketool-mcp.service; do
         install -m 0644 "$SRC/systemd/$u" "/etc/systemd/system/$u"
     done
     if [[ -n $DROPIN_USER ]]; then
@@ -183,7 +186,7 @@ if $WITH_SYSTEMD; then
         [[ -n $X_LOG_FILE ]] && rw+=" -$(dirname "$X_LOG_FILE")"
         [[ -n $X_AUDIT_LOG ]] && rw+=" -$(dirname "$X_AUDIT_LOG")"
         [[ -n $M_TEXTFILE_DIR ]] && rw+=" -$M_TEXTFILE_DIR"
-        for svc in bucketool-backup bucketool-verify; do
+        for svc in bucketool-backup bucketool-verify bucketool-mcp; do
             install -d -m 0755 "/etc/systemd/system/$svc.service.d"
             printf '[Service]\nUser=%s\nGroup=%s\nReadWritePaths=\nReadWritePaths=%s\n' \
                 "$DROPIN_USER" "$RUN_GROUP" "$rw" >"/etc/systemd/system/$svc.service.d/10-install.conf"
@@ -193,6 +196,7 @@ if $WITH_SYSTEMD; then
     systemctl daemon-reload
     systemctl enable --now bucketool-backup.timer bucketool-verify.timer
     say "timers enabled — check: systemctl list-timers 'bucketool-*'"
+    say "MCP unit installed but NOT enabled: needs mcp.enabled and the key first; then: systemctl enable --now bucketool-mcp"
 fi
 
 if [[ -n $OLD && $OLD != "$NEW" ]]; then say "updated bucketool v$OLD -> v$NEW"

@@ -74,6 +74,14 @@
     "bucket": "backup-catalog",
     "prefix": "bucketool-catalog"
   },
+  "mcp": {
+    "enabled": false,
+    "listen": "127.0.0.1",
+    "port": 8765,
+    "token_env": "BUCKETOOL_MCP_KEY",
+    "token_file": "",
+    "writes": false
+  },
   "drill": {
     "target": "scratch",
     "sources": [

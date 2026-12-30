@@ -88,6 +88,14 @@ drill:                              # weekly restore drill (systemd/bucketool-ve
   target: scratch
   sources: [media]
 
+mcp:                                # `bucketool mcp`: HTTP endpoint for AI hosts; off unless enabled
+  enabled: false
+  listen: 127.0.0.1                 # keep it on localhost, or put a TLS proxy in front
+  port: 8765
+  token_env: BUCKETOOL_MCP_KEY      # NAME of the variable in env_file holding the API key (32+ characters)
+  token_file: ""                    # or a file holding only the key (mode 0600 or 0640)
+  writes: false                     # true: also backup_source and verify_backup (reads are always on)
+
 # --------------------------------------------------------------------------
 #  Endpoints — S3 servers. A url, or separate fields (fields win).
 # --------------------------------------------------------------------------
